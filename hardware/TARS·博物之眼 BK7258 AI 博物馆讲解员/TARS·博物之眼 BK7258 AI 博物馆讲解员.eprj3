@@ -53,8 +53,8 @@
         "name": "Schematic1",
         "board": "c1d6058e6454d9ff",
         "source": "",
-        "version": "1796032840522",
-        "updateTime": 1796032840522
+        "version": "1796663391067",
+        "updateTime": 1796663391067
       }
     },
     "sheets": {
@@ -64,17 +64,8 @@
         "schematic_uuid": "fe89d433ce67f483",
         "zIndex": 1,
         "source": "",
-        "version": "1796662063062",
-        "updateTime": 1796662063062
-      },
-      "cdf89f2cd40120f5": {
-        "uuid": "cdf89f2cd40120f5",
-        "title": "音频与交互",
-        "schematic_uuid": "fe89d433ce67f483",
-        "zIndex": 4,
-        "source": "",
-        "version": "1796660544820",
-        "updateTime": 1796660544820
+        "version": "1796663391067",
+        "updateTime": 1796663391067
       },
       "1c6c2643b3e96980": {
         "uuid": "1c6c2643b3e96980",
@@ -85,15 +76,6 @@
         "version": "1796661760734",
         "updateTime": 1796661760734
       },
-      "19393f566fa3380d": {
-        "uuid": "19393f566fa3380d",
-        "title": "电源",
-        "schematic_uuid": "fe89d433ce67f483",
-        "zIndex": 0.5,
-        "source": "",
-        "version": "1796661179845",
-        "updateTime": 1796661179845
-      },
       "8c6fecfef58e6ac2": {
         "uuid": "8c6fecfef58e6ac2",
         "title": "外部连接",
@@ -102,6 +84,24 @@
         "source": "",
         "version": "1796661188939",
         "updateTime": 1796661188939
+      },
+      "19393f566fa3380d": {
+        "uuid": "19393f566fa3380d",
+        "title": "电源",
+        "schematic_uuid": "fe89d433ce67f483",
+        "zIndex": 0.5,
+        "source": "",
+        "version": "1796663261637",
+        "updateTime": 1796663261637
+      },
+      "cdf89f2cd40120f5": {
+        "uuid": "cdf89f2cd40120f5",
+        "title": "音频与交互",
+        "schematic_uuid": "fe89d433ce67f483",
+        "zIndex": 4,
+        "source": "",
+        "version": "1796660544820",
+        "updateTime": 1796660544820
       }
     },
     "pcbs": {
@@ -109,7 +109,6 @@
         "uuid": "bfcb7f628f83850e",
         "title": "PCB1",
         "board": "c1d6058e6454d9ff",
-        "zIndex": null,
         "parent_uuid": "",
         "source": "",
         "version": "1796032840573",
@@ -125,9 +124,9 @@
     },
     "blockSymbols": {},
     "owner": {
-      "uuid": "/Users/riguz/workspace/typedefai/tars-bk7258/hardware",
-      "username": "",
-      "nickname": ""
-    }
+      "uuid": "0819f05c4eef4c71ace90d822a990e87"
+    },
+    "simSchematics": {},
+    "simulations": {}
   }
 }
