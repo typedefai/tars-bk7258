@@ -1,0 +1,29 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.bak
+~$*
+
+# Logs
+*.log
+
+# EDA temp
+*.lck
+*.lock
+*.~
+*.autosave
+*_bak
+export_tmp/
+tmp/
+temp/
+
+# Build outputs
+build/
+dist/
+__pycache__/
+*.pyc
+.sdk/
+.vscode/
