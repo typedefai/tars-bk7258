@@ -20,6 +20,9 @@ export_tmp/
 tmp/
 temp/
 
+# EDA import backups
+hardware/*_backup/
+
 # Build outputs
 build/
 dist/
