@@ -54,14 +54,20 @@ BK7258_L Pin28 / GPIO P14 / SD_CLK
 ```text
 USB Type-C
   ├─ CC1 / CC2：各 5.1k 下拉到 GND
-  ├─ D+ / D-：经 4 颗 RCLAMP0521T-ES 保护
-  └─ VBUS：保险丝 + TVS + 10uF/100nF 后给 5V 系统
+  ├─ D+ / D-：经 RCLAMP0521T-ES 保护（U2=USB_D+，U7=USB_D-）
+  └─ VBUS：保险丝 + TVS（待补）+ 10uF/100nF 后给 5V 系统
 
 CH340K
-  ├─ UD+ / UD-：接 USB D+ / D-
-  ├─ TXD：100Ω 串阻 → BK7258_L Pin36 / GPIO P10 / UART0_RX
-  ├─ RXD：100Ω 串阻 ← BK7258_L Pin37 / GPIO P11 / UART0_TX
+  ├─ UD+ / UD-：接 USB D+ / D-（经 0Ω R27/R28）
+  ├─ TXD：100Ω 串阻(R4) → 0Ω(R37) → BK7258_L Pin36 / GPIO P10 / UART0_RX
+  ├─ RXD：100Ω 串阻(R5) → 0Ω(R38) ← BK7258_L Pin37 / GPIO P11 / UART0_TX
   └─ 供电：3V3，VCC 与 V3 按 3.3V 模式连接
+
+备用下载排针 H3（4P，外部 CH343P 等 USB-TTL 烧录用）
+  ├─ H3.1 → GND
+  ├─ H3.2 → NC
+  ├─ H3.3 → 100Ω(R39) → DL_UART0_RX（模组 UART0_TX 侧）
+  └─ H3.4 → 100Ω(R36) → DL_UART0_TX（模组 UART0_RX 侧）
 ```
 
 约束：
@@ -70,6 +76,9 @@ CH340K
 - 下载波特率不得超过 CH340K 能力，常用 115200 或 1500000。
 - BK7258_L 模组 Pin73 / Pin74（USB_DP / USB_DN）当前不接。
 - 不要再讨论“USB D+/D- 直接接 UART TX/RX”，实际链路是 USB 差分到 CH340K，再由 CH340K TTL UART 接 BK7258。
+- H3 电平必须 3.3V TTL，禁止接 5V 电平的 USB-TTL。
+- 使用 H3 烧录时建议移除 0Ω R37/R38 以隔离 CH340K（否则 CH340K TXD 与外部 TXD 双推挽对顶），至少断开 USB-C。
+- H3 为内部非热插拔接口，不要求 ESD。
 
 ### 3.2 TF 卡 SDIO 4-bit
 
@@ -125,6 +134,20 @@ PWDN           → 10k 下拉到 GND，当前不占 GPIO
 - `CAM_RST` 低有效，上拉到摄像头 IO 电源域。
 - `CAM_EN` 控制摄像头 2.8V / 1.8V LDO 的 CE，每路 CE 必须有 10k 下拉。
 
+FPC 入口保护（16 条信号线全覆盖）：
+
+```text
+ESD5344D ×4：
+  D1 → CAM_SDA / CAM_SCL / CAM_RST / CAM_PWDN
+  D2 → CAM_MCLK / CAM_PCLK / CAM_HSYNC / CAM_VSYNC
+  D5 → CAM_D0~D3
+  D6 → CAM_D4~D7
+
+22Ω 串阻 ×12：
+  主控页 R50/R51 → MCLK(P27) / PCLK(P29)，模组侧源端
+  外部连接页 R40~R49 → D0~D7 + HSYNC + VSYNC，FPC 入口侧
+```
+
 ### 3.4 0.96 寸 I2C OLED
 
 ```text
@@ -139,26 +162,33 @@ OLED_GND → GND
 - OLED 使用 I2C1，不能接 I2C0。
 - 若使用裸屏需要外置 4.7k 上拉到 3V3；若使用成品模块且已有上拉，避免重复上拉。
 
-### 3.5 双 PDM 麦克风 LMD4030T261-OAS02
+### 3.5 双 PDM 麦克风 LMD4030T261-OAS02 + 备份模拟麦
+
+PDM 双麦（主麦）：
 
 ```text
 MIC_CLK → BK7258_L Pin14 / GPIO P8 / DMIC_CLK
 MIC_DAT → BK7258_L Pin13 / GPIO P9 / DMIC_DAT
-```
 
-两颗麦克风：
-
-```text
 左麦 L/R → GND
 右麦 L/R → 3V3
 两颗 VDD → 3V3 + 100nF
 两颗 GND → GND
 ```
 
+备份模拟麦 MIC1（驻极体，接模组模拟麦输入）：
+
+```text
+MICBIAS(Pin21) → R33(100Ω) → R34(1.1K) → MIC1.+，C13(4.7uF) 滤波到 GND
+MIC1.+ → C18(1uF) → MICP1(Pin17)
+MIC1.− → C19(1uF) → MICN1(Pin18)，MIC1.− → R35(1.1K) → GND
+```
+
 约束：
 
-- 这是 PDM 数字麦，不是模拟麦。
-- 不接 MICP1 / MICN1 / MICP2 / MICN2 / MICBIAS。
+- PDM 双麦为主路，模拟麦 MIC1 为备份冗余，两条拾音链路并存。
+- PDM 是数字麦，不是模拟麦；模拟麦走 MICP1 / MICN1 / MICBIAS。
+- MICP2 / MICN2 不接。
 - 使用 P8/P9 后，不再外接 32.768kHz 晶振，RTC 使用内部 32K 或另择方案。
 
 ### 3.6 NS4150B 功放与喇叭
@@ -180,19 +210,19 @@ VDD → 5V 系统电源，建议来自 VBUS 保险丝下游
 
 - 测试 LED 使用空闲 GPIO 经 220Ω 串阻驱动。
 - RGB 使用已分配的 RGB 引脚或专用驱动方案，不得与 TF 卡、DVP、UART0、I2C、PDM、功放冲突。
-- 未使用但可以预留的 GPIO，建议用测试点或 2x5 排针导出，不要画无意义排针。
+- 未使用但可以预留的 GPIO，建议用测试点或排针导出，不要画无意义排针。
 
-当前可作为备用/排针候选的空闲脚：
+备用排针 **H5（12P）** 已定案导出：
 
 ```text
-GPIO P13, P25, P26, P40, P41, P42, P43
+GPIO P13, P24, P25, P26, P40, P41, P42, P43 + 3V3 + 5V_IN + GND×2
 ```
 
 注意：
 
-- Pin24 / GPIO P5 已用于 SD_DET，不再列为备用。
+- Pin24 / GPIO P5 已用于 SD_DET，不再列为备用（注意区分：GPIO P24 是模组 Pin8，仍是空闲脚，已在 H5 上导出）。
 - GPIO P14~P19 已用于 TF 卡，不再列为备用。
-- GPIO P38/P39 已用于 DVP_D6/DVP_D7，不再列为备用。
+- GPIO P38/P39 已用于 DVP_D6/DVP_D7，不得放进备用排针（已从 H5 移除）。
 - GPIO P44~P55 多为 RGB / ENET 专用复用脚，当前不接，优先放 NC，不建议放进备用排针。
 
 ---
@@ -262,8 +292,8 @@ RST（BK7258_L Pin3）      → 按官方要求处理，不重复加错误上拉
 6. CH340K TXD/RXD 交叉连接正确。
 7. DVP_MCLK 是 Pin51 / P27，不是 Pin10 / P28。
 8. 摄像头 PWDN 已 10k 下拉 GND。
-9. NS4150B 输出未加 LC 滤波。
-10. PDM 麦克风未接到模拟 MIC 输入脚。
+9. NS4150B 输出未加 LC 滤波，VDD 接 +5V。
+10. 模拟备份麦偏置在位：MICBIAS→100Ω/1.1K，MICP1/MICN1 有 1uF 隔直。
 
 ---
 
@@ -274,29 +304,31 @@ RST（BK7258_L Pin3）      → 按官方要求处理，不重复加错误上拉
 | 类别 | 命名 |
 |---|---|
 | TF 卡 | `SD_CLK`, `SD_CMD`, `SD_D0~SD_D3`, `SD_DET`, `SD_VDD_3V3` |
-| 摄像头 | `CAM_RST`, `CAM_EN`, `CAM_AVDD_2V8`, `CAM_DVDD_1V8`, `CAM_IOVDD_2V8`, `DVP_*` |
-| 调试串口 | `UART0_TX`, `UART0_RX`, `USB_DP`, `USB_DM` |
+| 摄像头 | `CAM_RST`, `CAM_EN`, `CAM_AVDD_2V8`, `CAM_DVDD_1V8`, `CAM_IOVDD_2V8`, `CAM_MCLK/PCLK/HSYNC/VSYNC/D0~D7` |
+| 调试串口 | `DL_UART0_TX`, `DL_UART0_RX`, `P10/RXD`, `P11/TXD`, `USB_D+`, `USB_D-` |
 | OLED | `OLED_SCL`, `OLED_SDA` |
 | PDM 麦克风 | `MIC_CLK`, `MIC_DAT`, `MIC_LSEL`, `MIC_RSEL` |
-| 音频功放 | `AUDIO_INP`, `AUDIO_INN`, `SPK_P`, `SPK_N` |
+| 模拟备份麦 | `MICP1`, `MICN1`, `MICBIAS` |
+| 音频功放 | `AUDLP`, `AUDLN`, `PA_EN`, `SPK_P`, `SPK_N` |
 | 备用扩展 | `EXP_*` |
 | 测试点 | `TP20` 起编号 |
 
-### 7.2 元件位号
+### 7.2 元件位号（按当前原理图实际位号）
 
-| 模块 | 位号建议 |
+| 模块 | 位号 |
 |---|---|
 | BK7258_L 模组 | U1 |
-| CH340K | U9 |
-| 摄像头 | U2 或 J2 |
-| TF 卡座 | J3 |
-| OLED 接口 | J4 |
-| 麦克风 | MK1 / MK2 |
-| 功放 | U6 |
-| 喇叭 | LS1 |
-| LDO | U10 以后按电源页分配 |
+| CH340K | U3 |
+| 摄像头 FPC | FPC2 |
+| TF 卡座 | U11 |
+| OLED 接口 | H1 |
+| PDM 麦克风 ×2 | U8 / U9 |
+| 模拟备份麦 | MIC1 |
+| 功放 | U10 |
+| 喇叭 | CN1 |
+| 备用下载排针 | H3 |
+| 备用排针 | H5 |
 | 测试点 | TP20 起 |
-| 排针备用 | JP20 起 |
 
 ---
 

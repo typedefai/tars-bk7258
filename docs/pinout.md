@@ -10,22 +10,27 @@
 | 外设 | 接口 | 引脚 |
 |---|---|---|
 | 下载/调试 | CH340K TTL UART0 | Pin36 / P10 / UART0_RX、Pin37 / P11 / UART0_TX |
+| 备用下载 | H3 排针（4P） | DL_UART0_TX / DL_UART0_RX / GND / NC |
 | TF 卡 | SDIO 4-bit | Pin28~33 / P14~P19；SD_DET Pin24 / P5 |
 | 摄像头 | DVP 8-bit + SCCB | 见下表 |
 | OLED 0.96" | I2C1 | Pin12 / P0 / I2C1_SCL、Pin11 / P1 / I2C1_SDA |
 | PDM 麦克风 ×2 | DMIC | Pin14 / P8 / DMIC_CLK、Pin13 / P9 / DMIC_DAT |
-| 音频功放 | 模拟差分 | AUDLP/AUDLN → NS4150B |
+| 备份模拟麦 MIC1 | 模拟差分 | Pin17 / MICP1、Pin18 / MICN1、Pin21 / MICBIAS |
+| 音频功放 | 模拟差分 | AUDLP/AUDLN → NS4150B（VDD = +5V） |
+| 备用排针 | H5（12P） | P13, P24, P25, P26, P40~P43 + 3V3 + 5V_IN + GND×2 |
 
 ## UART0 下载与调试
 
 ```text
-CH340K TXD --100Ω--> BK7258_L Pin36 / GPIO P10 / UART0_RX
-CH340K RXD <-100Ω--- BK7258_L Pin37 / GPIO P11 / UART0_TX
+CH340K TXD --100Ω(R4)--> 0Ω(R37) --> BK7258_L Pin36 / GPIO P10 / UART0_RX
+CH340K RXD <-100Ω(R5)--- 0Ω(R38) <-- BK7258_L Pin37 / GPIO P11 / UART0_TX
+备用下载 H3：H3.4 --100Ω(R36)--> DL_UART0_TX；H3.3 --100Ω(R39)--> DL_UART0_RX
 ```
 
 - 模组 Pin73 / Pin74（USB_DP / USB_DN）当前不接。
 - 下载波特率常用 115200 或 1500000。
 - USB 链路：USB 差分 → CH340K → TTL UART → BK7258。
+- H3 仅限 3.3V TTL；用 H3 烧录时移除 0Ω R37/R38 以隔离 CH340K。
 
 ## TF 卡（SDIO 4-bit）
 
@@ -69,6 +74,17 @@ CH340K RXD <-100Ω--- BK7258_L Pin37 / GPIO P11 / UART0_TX
 | CAM_EN | Pin7 / P23（控制 2.8V/1.8V LDO 的 CE，每路 10k 下拉） |
 | PWDN | 10k 下拉 GND，不占 GPIO |
 
+FPC 入口保护（16 线全覆盖）：
+
+| 保护 | 覆盖 |
+|---|---|
+| ESD5344D D1 | CAM_SDA / CAM_SCL / CAM_RST / CAM_PWDN |
+| ESD5344D D2 | CAM_MCLK / CAM_PCLK / CAM_HSYNC / CAM_VSYNC |
+| ESD5344D D5 | CAM_D0~D3 |
+| ESD5344D D6 | CAM_D4~D7 |
+| 22Ω R50/R51（主控页，模组侧） | MCLK(P27) / PCLK(P29) |
+| 22Ω R40~R49（外部连接页，FPC 侧） | D0~D7 + HSYNC + VSYNC |
+
 ## OLED（I2C1）
 
 ```text
@@ -76,18 +92,26 @@ OLED_SCL → BK7258_L Pin12 / GPIO P0 / I2C1_SCL
 OLED_SDA → BK7258_L Pin11 / GPIO P1 / I2C1_SDA
 ```
 
-## PDM 麦克风 ×2（LMD4030T261-OAS02）
+## PDM 麦克风 ×2（LMD4030T261-OAS02）+ 备份模拟麦 MIC1
 
 ```text
+PDM 双麦（主路）：
 MIC_CLK → Pin14 / P8 / DMIC_CLK
 MIC_DAT → Pin13 / P9 / DMIC_DAT
 左麦 L/R → GND，右麦 L/R → 3V3，VDD → 3V3 + 100nF
+
+备份模拟麦 MIC1（驻极体）：
+MICBIAS(Pin21) → R33(100Ω) → R34(1.1K) → MIC1.+，C13(4.7uF) 滤波到 GND
+MIC1.+ → C18(1uF) → MICP1(Pin17)
+MIC1.− → C19(1uF) → MICN1(Pin18)，MIC1.− → R35(1.1K) → GND
 ```
+
+- MICP2 / MICN2 不接。
 
 ## 备用 / 空闲 GPIO
 
 ```text
-备用候选：P13, P25, P26, P40, P41, P42, P43
+H5 排针（12P）：P13, P24, P25, P26, P40, P41, P42, P43 + 3V3 + 5V_IN + GND×2
 ```
 
 不接（NC 或测试点导出）：P2, P3, P4, P6, P7, P12, P28
