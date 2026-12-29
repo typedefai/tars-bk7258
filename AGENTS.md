@@ -196,7 +196,8 @@ MIC1.− → C19(1uF) → MICN1(Pin18)，MIC1.− → R35(1.1K) → GND
 ```text
 AUDLP → NS4150B INP
 AUDLN → NS4150B INN
-OUTP/OUTN → 4Ω 喇叭
+PA_EN (CTRL) → BK7258_L Pin8 / GPIO P24（H5.2，高电平使能）
+OUTP/OUTN → 4Ω 喇叭（8Ω 1W 可用于测试，需限制音量）
 VDD → 5V 系统电源，建议来自 VBUS 保险丝下游
 ```
 

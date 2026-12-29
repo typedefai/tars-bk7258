@@ -101,7 +101,7 @@ CONFIG_AT_MAX_PORT_CNT=1
 #
 # Audio Play
 #
-# CONFIG_AUDIO_PLAY is not set
+CONFIG_AUDIO_PLAY=y
 # end of Audio Play
 
 #

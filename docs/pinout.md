@@ -16,7 +16,7 @@
 | OLED 0.96" | I2C1 | Pin12 / P0 / I2C1_SCL、Pin11 / P1 / I2C1_SDA |
 | PDM 麦克风 ×2 | DMIC | Pin14 / P8 / DMIC_CLK、Pin13 / P9 / DMIC_DAT |
 | 备份模拟麦 MIC1 | 模拟差分 | Pin17 / MICP1、Pin18 / MICN1、Pin21 / MICBIAS |
-| 音频功放 | 模拟差分 | AUDLP/AUDLN → NS4150B（VDD = +5V） |
+| 音频功放 | 模拟差分 | AUDLP/AUDLN → NS4150B（VDD = +5V）；PA_EN → Pin8 / P24 |
 | 备用排针 | H5（12P） | P13, P24, P25, P26, P40~P43 + 3V3 + 5V_IN + GND×2 |
 
 ## UART0 下载与调试
@@ -108,10 +108,23 @@ MIC1.− → C19(1uF) → MICN1(Pin18)，MIC1.− → R35(1.1K) → GND
 
 - MICP2 / MICN2 不接。
 
+## 音频功放（NS4150B）
+
+```text
+AUDLP → BK7258_L Pin16 / AUDLP → NS4150B INP
+AUDLN → BK7258_L Pin15 / AUDLN → NS4150B INN
+PA_EN → U10 pin1 CTRL → H5.2 / BK7258_L Pin8 / GPIO P24
+```
+
+- NS4150B CTRL 高电平使能、低电平 Shutdown；R12 10k 下拉到 GND。
+- 固件在播放期间驱动 P24 高电平，播放结束拉低关断。
+
 ## 备用 / 空闲 GPIO
 
 ```text
 H5 排针（12P）：P13, P24, P25, P26, P40, P41, P42, P43 + 3V3 + 5V_IN + GND×2
 ```
 
-不接（NC 或测试点导出）：P2, P3, P4, P6, P7, P12, P28
+- `P24` 已用于 `PA_EN`（H5.2）。
+- `P25` 已用于测试 LED2（H5.3）。
+- 不接（NC 或测试点导出）：P2, P3, P4, P6, P7, P12, P28
