@@ -2,11 +2,9 @@
 #include "font5x7.h"
 
 #include <string.h>
-#include <components/log.h>
+#include <common/bk_include.h>
 #include <driver/i2c.h>
 #include <os/os.h>
-
-#define TAG "OLED"
 
 #define OLED_I2C_ID          I2C_ID_1
 #define OLED_I2C_BAUD_RATE   I2C_BAUD_RATE_400KHZ
@@ -127,7 +125,6 @@ bk_err_t oled_init(void)
 
     bk_err_t ret = bk_i2c_driver_init();
     if (ret != BK_OK) {
-        BK_LOGE(TAG, "i2c driver init failed: %d\r\n", ret);
         return ret;
     }
 
@@ -139,7 +136,6 @@ bk_err_t oled_init(void)
 
     ret = bk_i2c_init(OLED_I2C_ID, &cfg);
     if (ret != BK_OK) {
-        BK_LOGE(TAG, "i2c1 init failed: %d\r\n", ret);
         return ret;
     }
 
@@ -150,27 +146,21 @@ bk_err_t oled_init(void)
     } else if (oled_probe(OLED_ADDR_ALT)) {
         s_i2c_addr = OLED_ADDR_ALT;
     } else {
-        BK_LOGE(TAG, "SSD1306 not found at 0x%02X or 0x%02X\r\n",
-                OLED_ADDR_PRIMARY, OLED_ADDR_ALT);
         return BK_ERR_I2C_ACK_TIMEOUT;
     }
 
     ret = oled_write_cmds(init_seq, sizeof(init_seq));
     if (ret != BK_OK) {
-        BK_LOGE(TAG, "SSD1306 init sequence failed: %d\r\n", ret);
         return ret;
     }
 
     oled_clear();
     ret = oled_flush();
     if (ret != BK_OK) {
-        BK_LOGE(TAG, "SSD1306 clear failed: %d\r\n", ret);
         return ret;
     }
 
     s_ready = true;
-    BK_LOGI(TAG, "SSD1306 ready on I2C1 (P0=SCL, P1=SDA), addr=0x%02X\r\n",
-            s_i2c_addr);
     return BK_OK;
 }
 

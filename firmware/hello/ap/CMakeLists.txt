@@ -1,5 +1,5 @@
 set(incs .)
-set(srcs ap_main.c oled_ssd1306.c speaker_test.c tars_voice_pcm.c)
+set(srcs ap_main.c oled_ssd1306.c mic_test.c speaker_test.c)
 
 set(priv_req audio_play)
 

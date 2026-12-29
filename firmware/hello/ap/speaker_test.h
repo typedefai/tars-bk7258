@@ -8,9 +8,9 @@
 extern "C" {
 #endif
 
-bk_err_t speaker_test_start(void);
-bool speaker_is_speaking(void);
-uint32_t speaker_get_progress(void);
+bk_err_t speaker_loopback_start(void);
+int speaker_loopback_write_mono16(const int16_t *samples, uint32_t count);
+void speaker_loopback_set_pa(bool on);
 
 #ifdef __cplusplus
 }
