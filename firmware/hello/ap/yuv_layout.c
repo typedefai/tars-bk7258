@@ -1,6 +1,9 @@
 #include "yuv_layout.h"
 
 #include <string.h>
+#include <components/log.h>
+
+#define TAG "YUV_LAY"
 
 typedef struct {
     uint8_t y0;
@@ -180,6 +183,14 @@ void yuv_layout_analyze(const uint8_t *frame, uint32_t width, uint32_t height,
     /* Only update when one pairing clearly dominates; otherwise keep the last
      * confident detection (a flat scene has little luma/chroma distinction). */
     if (update_auto && best > 0 && best * 10U >= second * 11U) {
+        if (s_auto != detected) {
+            BK_LOGI(TAG, "auto layout %s -> %s diff=%u,%u,%u,%u mean=%u,%u,%u,%u\r\n",
+                    yuv_layout_name(s_auto), yuv_layout_name(detected),
+                    (unsigned int)stats->diff[0], (unsigned int)stats->diff[1],
+                    (unsigned int)stats->diff[2], (unsigned int)stats->diff[3],
+                    (unsigned int)stats->mean[0], (unsigned int)stats->mean[1],
+                    (unsigned int)stats->mean[2], (unsigned int)stats->mean[3]);
+        }
         s_auto = detected;
     }
 }

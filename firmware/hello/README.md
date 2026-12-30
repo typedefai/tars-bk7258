@@ -90,7 +90,7 @@ OLED 状态行 : 192.168.10.1 20fps
 - 查看摄像头状态（fps、帧数）、SD 卡挂载/容量、AP SSID/IP 与运行时间
 - 查看 SD 卡根目录文件列表
 - 抓拍 640x480 BMP 保存到 TF 卡，或通过命令台发送命令
-- 摄像头 YUV 字节序自动检测 + 页面 `YUV auto/...` 手动切换；`YUV stats` 输出各字节槽位统计与中心行原始字节，便于定位颜色/字节序问题
+- 摄像头 YUV 字节序自动检测 + 页面 `YUV auto/...` 手动切换；`YUV stats` 会抓一帧把各字节槽位统计与中心行原始字节打印到串口日志（`TARS_NET` 标签 `yuvstats:`），自动布局切换也会打印 `YUV_LAY` 日志；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
 
 命令台 / 命令行支持：
 
@@ -133,7 +133,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-dcf66cb3a2c3e6d82fa42ec7d84cd2d83261bf9c42b2d71bc368e557e35bed93
+42daa2119cb1517fe6bbf5bee1342609d3296434138b2acf31905c043606e9da
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出

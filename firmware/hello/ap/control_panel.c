@@ -415,7 +415,7 @@ static void handle_snapshot(int fd, const char *query)
     (void)send_bmp_snapshot(fd, step, layout);
 }
 
-static void handle_yuvstats(int fd)
+static int build_yuvstats(char *out, size_t out_len)
 {
     yuv_stats_t st;
     const uint8_t *yuyv;
@@ -425,18 +425,21 @@ static void handle_yuvstats(int fd)
     static const char hex[] = "0123456789abcdef";
     int n;
 
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
     if (!camera_test_is_ready()) {
-        http_send_text(fd, 503, "Service Unavailable", "camera not ready\n");
-        return;
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
     }
     if (!camera_test_capture_frame(1500)) {
-        http_send_text(fd, 503, "Service Unavailable", "camera capture timeout\n");
-        return;
+        n = snprintf(out, out_len, "ERR: camera capture timeout\n");
+        return n;
     }
     yuyv = camera_test_get_capture_yuyv();
     if (yuyv == NULL) {
-        http_send_text(fd, 503, "Service Unavailable", "no capture frame\n");
-        return;
+        n = snprintf(out, out_len, "ERR: no capture frame\n");
+        return n;
     }
     memset(&st, 0, sizeof(st));
     yuv_layout_analyze(yuyv, CAMERA_TEST_WIDTH, CAMERA_TEST_HEIGHT, &st, true);
@@ -447,13 +450,13 @@ static void handle_yuvstats(int fd)
         sample[i * 2 + 1] = hex[sp[i] & 0x0F];
     }
     sample[32] = '\0';
-    n = snprintf(s_resp, sizeof(s_resp),
+    n = snprintf(out, out_len,
                  "{\"active\":\"%s\",\"auto\":\"%s\",\"override\":\"%s\",\"detected\":\"%s\","
                  "\"diff\":[%u,%u,%u,%u],"
                  "\"mean\":[%u,%u,%u,%u],"
                  "\"min\":[%u,%u,%u,%u],"
                  "\"max\":[%u,%u,%u,%u],"
-                 "\"sample_row\":%u,\"sample_offset\":640,\"sample_hex\":\"%s\"}\n",
+                 "\"sample_row\":%u,\"sample_offset\":640,\"sample_hex\":\"%s\"}",
                  yuv_layout_name(yuv_layout_active()),
                  yuv_layout_name(yuv_layout_auto_detected()),
                  yuv_layout_name(yuv_layout_override()),
@@ -468,11 +471,26 @@ static void handle_yuvstats(int fd)
                  (unsigned int)st.max[2], (unsigned int)st.max[3],
                  (unsigned int)(CAMERA_TEST_HEIGHT / 2U), sample);
     if (n > 0) {
-        if ((size_t)n >= sizeof(s_resp)) {
-            n = (int)sizeof(s_resp) - 1;
+        if ((size_t)n >= out_len) {
+            n = (int)out_len - 1;
         }
-        (void)http_send_response(fd, 200, "OK", "application/json", s_resp, (size_t)n);
+        BK_LOGI(TAG, "yuvstats: %s\r\n", out);
     }
+    return n;
+}
+
+static void handle_yuvstats(int fd)
+{
+    int n = build_yuvstats(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "yuvstats failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "application/json", s_resp, (size_t)n);
 }
 
 static void execute_command(char *cmd, char *out, size_t out_len)
@@ -506,6 +524,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  ls                   list files on the SD card (1:/)\n"
                    "  capture [name]       capture 640x480 BMP to SD (default CAP_0001.BMP)\n"
                    "  layout [name]        show/set YUV layout (auto/yuyv/yvyu/uyvy/vyuy/yyuv/uvyy)\n"
+                   "  yuvstats             capture frame and print YUV byte statistics (also serial log)\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -566,6 +585,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                            yuv_layout_name(yuv_layout_auto_detected()),
                            yuv_layout_name(yuv_layout_override()));
             }
+        }
+    } else if (strcmp(cmd, "yuvstats") == 0 || strcmp(cmd, "stats") == 0) {
+        int n = build_yuvstats(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
         }
     } else if (strcmp(cmd, "camreg") == 0 || strcmp(cmd, "reg") == 0) {
         unsigned int page = 0;
@@ -642,6 +666,7 @@ static void handle_cmd(int fd, const char *query, const char *body)
     }
     BK_LOGI(TAG, "cmd: %s\r\n", cmd);
     execute_command(cmd, s_resp, sizeof(s_resp));
+    BK_LOGI(TAG, "cmd out: %s\r\n", s_resp);
     (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
                              s_resp, strlen(s_resp));
 }
