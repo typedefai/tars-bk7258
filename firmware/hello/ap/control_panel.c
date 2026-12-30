@@ -493,6 +493,93 @@ static void handle_yuvstats(int fd)
     (void)http_send_response(fd, 200, "OK", "application/json", s_resp, (size_t)n);
 }
 
+static void diag_reg_group(char *out, size_t out_len, size_t *used,
+                           const char *label, uint8_t page,
+                           const uint8_t *regs, size_t count)
+{
+    char line[320];
+    int pos = snprintf(line, sizeof(line), "%s:", label);
+
+    if (pos < 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        uint8_t val = 0;
+        int add;
+        if (camera_test_read_reg(page, regs[i], &val) == BK_OK) {
+            add = snprintf(line + pos, sizeof(line) - (size_t)pos, " %02X=%02X",
+                           regs[i], val);
+        } else {
+            add = snprintf(line + pos, sizeof(line) - (size_t)pos, " %02X=??",
+                           regs[i]);
+        }
+        if (add <= 0 || (size_t)(pos + add) >= sizeof(line)) {
+            break;
+        }
+        pos += add;
+    }
+    BK_LOGI(TAG, "diag %s\r\n", line);
+    out_printf(out, out_len, used, "%s\n", line);
+}
+
+static int build_diag(char *out, size_t out_len)
+{
+    static const uint8_t p0_regs[] = {
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x89, 0xad, 0xae, 0xaf,
+        0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xc6, 0xc7,
+    };
+    static const uint8_t p1_regs[] = {
+        0x01, 0x13, 0x14, 0x50, 0x51, 0x52, 0x53, 0x54, 0x56,
+        0x58, 0x5b, 0x75, 0x76, 0x77, 0x78,
+    };
+    static const uint8_t p2_regs[] = {
+        0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xda, 0xdb,
+        0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9,
+    };
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    n = build_yuvstats(out, out_len);
+    if (n < 0) {
+        return n;
+    }
+    if (n > 0 && strncmp(out, "ERR:", 4) == 0) {
+        return n;
+    }
+    if (n > 0) {
+        if ((size_t)n >= out_len) {
+            n = (int)out_len - 1;
+        }
+        used = (size_t)n;
+        out_printf(out, out_len, &used, "\n");
+    }
+    if (camera_test_is_ready()) {
+        diag_reg_group(out, out_len, &used, "P0", 0, p0_regs, sizeof(p0_regs));
+        diag_reg_group(out, out_len, &used, "P1", 1, p1_regs, sizeof(p1_regs));
+        diag_reg_group(out, out_len, &used, "P2", 2, p2_regs, sizeof(p2_regs));
+        (void)camera_test_write_reg(0, 0xFE, 0x00); /* restore page 0 */
+    }
+    return (int)used;
+}
+
+static void handle_diag(int fd)
+{
+    int n = build_diag(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "diag failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -525,6 +612,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  capture [name]       capture 640x480 BMP to SD (default CAP_0001.BMP)\n"
                    "  layout [name]        show/set YUV layout (auto/yuyv/yvyu/uyvy/vyuy/yyuv/uvyy)\n"
                    "  yuvstats             capture frame and print YUV byte statistics (also serial log)\n"
+                   "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -588,6 +676,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "yuvstats") == 0 || strcmp(cmd, "stats") == 0) {
         int n = build_yuvstats(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "diag") == 0 || strcmp(cmd, "camdump") == 0) {
+        int n = build_diag(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -763,6 +856,8 @@ static void handle_client(int fd)
         handle_snapshot(fd, query);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/yuvstats") == 0) {
         handle_yuvstats(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/diag") == 0) {
+        handle_diag(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
