@@ -1,0 +1,824 @@
+#include "control_panel.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <components/log.h>
+#include <components/netif.h>
+#include <components/system.h>
+#include <lwip/inet.h>
+#include <lwip/sockets.h>
+#include <os/os.h>
+#include <modules/wifi.h>
+#include "wifi_api.h"
+
+#include "camera_test.h"
+#include "control_panel_ui.h"
+#include "sdcard_test.h"
+
+#define TAG "TARS_NET"
+
+#define CP_AP_SSID_PREFIX   "TARS"
+#define CP_AP_PASSWORD      "tars12345"
+#define CP_AP_CHANNEL       6
+#define CP_AP_IP            "192.168.10.1"
+#define CP_AP_MASK          "255.255.255.0"
+#define CP_AP_GW            "192.168.10.1"
+#define CP_HTTP_PORT        80
+
+#define CP_REQ_BUF_SIZE     2048
+#define CP_RESP_BUF_SIZE    2048
+#define CP_FILES_BUF_SIZE   2048
+#define CP_BMP_ROW_SIZE     (CAMERA_TEST_WIDTH * 3)
+
+static char s_ssid[WIFI_SSID_STR_LEN];
+static char s_ip[NETIF_IP4_STR_LEN];
+static volatile bool s_started;
+static volatile bool s_reboot_pending;
+static uint32_t s_capture_seq;
+
+static char s_req[CP_REQ_BUF_SIZE];
+static char s_resp[CP_RESP_BUF_SIZE];
+static char s_files[CP_FILES_BUF_SIZE];
+static char s_hdr[256];
+static uint8_t s_bmp_row[CP_BMP_ROW_SIZE];
+
+static void trim_inplace(char *s)
+{
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (p != s) {
+        memmove(s, p, strlen(p) + 1);
+    }
+    size_t n = strlen(s);
+    while (n > 0) {
+        char c = s[n - 1];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            break;
+        }
+        s[--n] = '\0';
+    }
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static void url_decode_n(const char *src, size_t len, char *dst, size_t dst_len)
+{
+    size_t i = 0;
+    size_t o = 0;
+
+    if (dst_len == 0) {
+        return;
+    }
+    while (i < len && o + 1 < dst_len) {
+        char c = src[i++];
+        if (c == '+') {
+            dst[o++] = ' ';
+        } else if (c == '%' && (i + 1) < len) {
+            int hi = hex_val(src[i]);
+            int lo = hex_val(src[i + 1]);
+            if (hi >= 0 && lo >= 0) {
+                dst[o++] = (char)((hi << 4) | lo);
+                i += 2;
+            } else {
+                dst[o++] = c;
+            }
+        } else {
+            dst[o++] = c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static bool query_get_param(const char *query, const char *key, char *out, size_t out_len, bool decode)
+{
+    size_t key_len;
+    const char *p;
+
+    if (query == NULL || key == NULL || out == NULL || out_len == 0) {
+        return false;
+    }
+    key_len = strlen(key);
+    p = query;
+    while (*p != '\0') {
+        const char *amp = strchr(p, '&');
+        size_t len = (amp != NULL) ? (size_t)(amp - p) : strlen(p);
+        if (len > key_len && strncmp(p, key, key_len) == 0 && p[key_len] == '=') {
+            const char *val = p + key_len + 1;
+            size_t vlen = len - key_len - 1;
+            if (decode) {
+                url_decode_n(val, vlen, out, out_len);
+            } else {
+                if (vlen >= out_len) {
+                    vlen = out_len - 1;
+                }
+                memcpy(out, val, vlen);
+                out[vlen] = '\0';
+            }
+            return true;
+        }
+        if (amp == NULL) {
+            break;
+        }
+        p = amp + 1;
+    }
+    return false;
+}
+
+static bool ci_starts_with(const char *s, const char *prefix)
+{
+    while (*prefix != '\0') {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t find_content_length(const char *req, const char *hdr_end)
+{
+    const char *p = strstr(req, "\r\n");
+
+    while (p != NULL && p < hdr_end) {
+        const char *line = p + 2;
+        if (line >= hdr_end) {
+            break;
+        }
+        if (ci_starts_with(line, "content-length:")) {
+            size_t v = 0;
+            line += 15;
+            while (line < hdr_end && (*line == ' ' || *line == '\t')) {
+                line++;
+            }
+            while (line < hdr_end && *line >= '0' && *line <= '9') {
+                v = v * 10 + (size_t)(*line - '0');
+                if (v > 1000000U) {
+                    return 1000001U;
+                }
+                line++;
+            }
+            return v;
+        }
+        p = strstr(line, "\r\n");
+    }
+    return 0;
+}
+
+static bool http_send_all(int fd, const void *data, size_t len)
+{
+    const char *p = (const char *)data;
+
+    while (len > 0) {
+        int n = send(fd, p, len, 0);
+        if (n > 0) {
+            p += n;
+            len -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool http_send_response(int fd, int code, const char *reason, const char *ctype,
+                               const void *body, size_t body_len)
+{
+    int n = snprintf(s_hdr, sizeof(s_hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %u\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n",
+                     code, reason, ctype, (unsigned int)body_len);
+    if (n <= 0 || (size_t)n >= sizeof(s_hdr)) {
+        return false;
+    }
+    if (!http_send_all(fd, s_hdr, (size_t)n)) {
+        return false;
+    }
+    if (body != NULL && body_len > 0) {
+        return http_send_all(fd, body, body_len);
+    }
+    return true;
+}
+
+static void http_send_text(int fd, int code, const char *reason, const char *text)
+{
+    size_t len = (text != NULL) ? strlen(text) : 0;
+    (void)http_send_response(fd, code, reason, "text/plain; charset=utf-8", text, len);
+}
+
+static void bmp_put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static void bmp_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static uint8_t clamp_u8(int v)
+{
+    if (v < 0) {
+        return 0;
+    }
+    if (v > 255) {
+        return 255;
+    }
+    return (uint8_t)v;
+}
+
+static void yuv_pair_to_bgr(uint8_t *dst0, uint8_t *dst1,
+                            int y0, int y1, int u, int v)
+{
+    int r0 = y0 + ((1436 * v) >> 10);
+    int g0 = y0 - ((352 * u + 731 * v) >> 10);
+    int b0 = y0 + ((1814 * u) >> 10);
+    int r1 = y1 + ((1436 * v) >> 10);
+    int g1 = y1 - ((352 * u + 731 * v) >> 10);
+    int b1 = y1 + ((1814 * u) >> 10);
+
+    dst0[0] = clamp_u8(b0);
+    dst0[1] = clamp_u8(g0);
+    dst0[2] = clamp_u8(r0);
+    dst1[0] = clamp_u8(b1);
+    dst1[1] = clamp_u8(g1);
+    dst1[2] = clamp_u8(r1);
+}
+
+static void out_printf(char *out, size_t out_len, size_t *used, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (*used + 1 >= out_len) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(out + *used, out_len - *used, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t add = (size_t)n;
+        if (add >= out_len - *used) {
+            add = out_len - *used - 1;
+        }
+        *used += add;
+    }
+}
+
+static void handle_status(int fd)
+{
+    uint32_t total_mb = 0;
+    uint32_t free_mb = 0;
+    uint32_t cluster_kb = 0;
+    int n;
+
+    sdcard_test_get_usage(&total_mb, &free_mb, &cluster_kb);
+    n = snprintf(s_resp, sizeof(s_resp),
+                 "{\"camera_ready\":%s,"
+                 "\"camera_frame\":%s,"
+                 "\"fps\":%u,"
+                 "\"frames\":%u,"
+                 "\"sd_mounted\":%s,"
+                 "\"sd_total_mb\":%u,"
+                 "\"sd_free_mb\":%u,"
+                 "\"sd_cluster_kb\":%u,"
+                 "\"ap_ssid\":\"%s\","
+                 "\"ap_ip\":\"%s\","
+                 "\"uptime_ms\":%u}\n",
+                 camera_test_is_ready() ? "true" : "false",
+                 camera_test_has_frame() ? "true" : "false",
+                 (unsigned int)camera_test_get_fps(),
+                 (unsigned int)camera_test_get_frame_count(),
+                 sdcard_test_is_mounted() ? "true" : "false",
+                 (unsigned int)total_mb,
+                 (unsigned int)free_mb,
+                 (unsigned int)cluster_kb,
+                 s_ssid,
+                 s_ip,
+                 (unsigned int)rtos_get_time());
+    if (n > 0) {
+        if ((size_t)n >= sizeof(s_resp)) {
+            n = (int)sizeof(s_resp) - 1;
+        }
+        (void)http_send_response(fd, 200, "OK", "application/json", s_resp, (size_t)n);
+    }
+}
+
+static void handle_files(int fd)
+{
+    uint32_t n = sdcard_test_list_text(s_files, sizeof(s_files));
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8", s_files, n);
+}
+
+static bool send_bmp_snapshot(int fd, int step)
+{
+    const uint8_t *yuyv = camera_test_get_capture_yuyv();
+    uint8_t hdr[54] = {0};
+    uint32_t w;
+    uint32_t h;
+    uint32_t row_size;
+    uint32_t file_size;
+    uint32_t out_pairs;
+    int n;
+
+    if (yuyv == NULL) {
+        return false;
+    }
+    w = CAMERA_TEST_WIDTH / (uint32_t)step;
+    h = CAMERA_TEST_HEIGHT / (uint32_t)step;
+    row_size = w * 3U;
+    file_size = 54U + row_size * h;
+
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    bmp_put_le32(&hdr[2], file_size);
+    bmp_put_le32(&hdr[10], 54);
+    bmp_put_le32(&hdr[14], 40);
+    bmp_put_le32(&hdr[18], w);
+    bmp_put_le32(&hdr[22], h);
+    bmp_put_le16(&hdr[26], 1);
+    bmp_put_le16(&hdr[28], 24);
+    bmp_put_le32(&hdr[34], row_size * h);
+    bmp_put_le32(&hdr[38], 2835);
+    bmp_put_le32(&hdr[42], 2835);
+
+    n = snprintf(s_hdr, sizeof(s_hdr),
+                 "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: image/bmp\r\n"
+                 "Content-Length: %u\r\n"
+                 "Cache-Control: no-store\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned int)file_size);
+    if (n <= 0 || (size_t)n >= sizeof(s_hdr)) {
+        return false;
+    }
+    if (!http_send_all(fd, s_hdr, (size_t)n)) {
+        return false;
+    }
+    if (!http_send_all(fd, hdr, sizeof(hdr))) {
+        return false;
+    }
+
+    out_pairs = w / 2U;
+    for (uint32_t oy = 0; oy < h; oy++) {
+        uint32_t sy = (h - 1U - oy) * (uint32_t)step;
+        const uint8_t *src_row = yuyv + (size_t)sy * CAMERA_TEST_WIDTH * 2U;
+        uint8_t *dst = s_bmp_row;
+        for (uint32_t k = 0; k < out_pairs; k++) {
+            const uint8_t *p = src_row + (size_t)k * (uint32_t)step * 4U;
+            yuv_pair_to_bgr(dst, dst + 3, p[0], p[2], (int)p[1] - 128, (int)p[3] - 128);
+            dst += 6;
+        }
+        if (!http_send_all(fd, s_bmp_row, row_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void handle_snapshot(int fd, const char *query)
+{
+    int step = 2;
+    char sz[16];
+
+    if (!camera_test_is_ready()) {
+        http_send_text(fd, 503, "Service Unavailable", "camera not ready\n");
+        return;
+    }
+    if (query_get_param(query, "size", sz, sizeof(sz), false)) {
+        if (strcmp(sz, "640") == 0 || strcmp(sz, "full") == 0) {
+            step = 1;
+        } else if (strcmp(sz, "160") == 0) {
+            step = 4;
+        } else {
+            step = 2;
+        }
+    }
+    if (!camera_test_capture_frame(1500)) {
+        http_send_text(fd, 503, "Service Unavailable", "camera capture timeout\n");
+        return;
+    }
+    (void)send_bmp_snapshot(fd, step);
+}
+
+static void execute_command(char *cmd, char *out, size_t out_len)
+{
+    char *arg;
+    size_t used = 0;
+
+    out[0] = '\0';
+    trim_inplace(cmd);
+    if (cmd[0] == '\0') {
+        out_printf(out, out_len, &used, "ERR: empty command\n");
+        return;
+    }
+    arg = cmd;
+    while (*arg != '\0' && *arg != ' ' && *arg != '\t') {
+        arg++;
+    }
+    if (*arg != '\0') {
+        *arg++ = '\0';
+        while (*arg == ' ' || *arg == '\t') {
+            arg++;
+        }
+    }
+    trim_inplace(arg);
+
+    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0) {
+        out_printf(out, out_len, &used,
+                   "Commands:\n"
+                   "  help                 show this help\n"
+                   "  status               camera / SD / WiFi status\n"
+                   "  ls                   list files on the SD card (1:/)\n"
+                   "  capture [name]       capture 640x480 BMP to SD (default CAP_0001.BMP)\n"
+                   "  reboot               reboot the board\n");
+    } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
+        uint32_t total = 0;
+        uint32_t free_mb = 0;
+        uint32_t cluster = 0;
+        sdcard_test_get_usage(&total, &free_mb, &cluster);
+        out_printf(out, out_len, &used, "camera: %s, frames=%u, fps=%u\n",
+                   camera_test_is_ready() ? "ready" : "not ready",
+                   (unsigned int)camera_test_get_frame_count(),
+                   (unsigned int)camera_test_get_fps());
+        out_printf(out, out_len, &used, "sd: %s, total=%u MB, free=%u MB, cluster=%u KB\n",
+                   sdcard_test_is_mounted() ? "mounted" : "not mounted",
+                   (unsigned int)total, (unsigned int)free_mb, (unsigned int)cluster);
+        out_printf(out, out_len, &used, "ap: ssid=%s, ip=%s, url=http://%s/\n",
+                   s_ssid, s_ip, s_ip);
+        out_printf(out, out_len, &used, "uptime=%u ms\n",
+                   (unsigned int)rtos_get_time());
+    } else if (strcmp(cmd, "ls") == 0 || strcmp(cmd, "list") == 0 || strcmp(cmd, "files") == 0) {
+        uint32_t n = sdcard_test_list_text(out, (uint32_t)out_len);
+        if (n == 0) {
+            out_printf(out, out_len, &used, "(empty)\n");
+        }
+    } else if (strcmp(cmd, "capture") == 0 || strcmp(cmd, "cap") == 0 || strcmp(cmd, "photo") == 0) {
+        char name[48];
+        uint32_t size = 0;
+        if (arg[0] != '\0') {
+            if (strlen(arg) >= sizeof(name)) {
+                out_printf(out, out_len, &used, "ERR: filename too long (max 40)\n");
+                return;
+            }
+            strcpy(name, arg);
+        } else {
+            snprintf(name, sizeof(name), "CAP_%04u.BMP", (unsigned int)(++s_capture_seq));
+        }
+        if (sdcard_test_capture_bmp(name, &size) == BK_OK) {
+            out_printf(out, out_len, &used, "OK: saved 1:/%s (%u bytes, 640x480 BMP)\n",
+                       name, (unsigned int)size);
+        } else {
+            out_printf(out, out_len, &used, "ERR: capture failed (camera/SD/filename)\n");
+        }
+    } else if (strcmp(cmd, "reboot") == 0 || strcmp(cmd, "reset") == 0) {
+        s_reboot_pending = true;
+        out_printf(out, out_len, &used, "Rebooting board...\n");
+    } else {
+        out_printf(out, out_len, &used, "ERR: unknown command '%s'\nType 'help' for commands.\n", cmd);
+    }
+}
+
+static bool extract_command(const char *query, const char *body, char *out, size_t out_len)
+{
+    if (query_get_param(query, "cmd", out, out_len, true)) {
+        trim_inplace(out);
+        return out[0] != '\0';
+    }
+    if (body != NULL && body[0] != '\0') {
+        char raw[512];
+        size_t n = strlen(body);
+        if (n >= sizeof(raw)) {
+            n = sizeof(raw) - 1;
+        }
+        memcpy(raw, body, n);
+        raw[n] = '\0';
+        trim_inplace(raw);
+        if (strncmp(raw, "cmd=", 4) == 0) {
+            url_decode_n(raw + 4, strlen(raw + 4), out, out_len);
+        } else {
+            url_decode_n(raw, strlen(raw), out, out_len);
+        }
+        trim_inplace(out);
+        return out[0] != '\0';
+    }
+    if (query != NULL && query[0] != '\0' && strchr(query, '=') == NULL) {
+        url_decode_n(query, strlen(query), out, out_len);
+        trim_inplace(out);
+        return out[0] != '\0';
+    }
+    return false;
+}
+
+static void handle_cmd(int fd, const char *query, const char *body)
+{
+    char cmd[512];
+
+    if (!extract_command(query, body, cmd, sizeof(cmd))) {
+        http_send_text(fd, 400, "Bad Request", "missing command\n");
+        return;
+    }
+    BK_LOGI(TAG, "cmd: %s\r\n", cmd);
+    execute_command(cmd, s_resp, sizeof(s_resp));
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, strlen(s_resp));
+}
+
+static void handle_client(int fd)
+{
+    size_t len = 0;
+    char *hdr_end = NULL;
+    uint32_t start = rtos_get_time();
+    size_t hdr_len;
+    size_t content_len;
+    size_t have;
+    char *body;
+    char method[8];
+    char target[256];
+    char *query = NULL;
+    char *qmark;
+    const char *path;
+
+    s_req[0] = '\0';
+    while (len < sizeof(s_req) - 1) {
+        int n = recv(fd, s_req + len, sizeof(s_req) - 1 - len, 0);
+        if (n > 0) {
+            len += (size_t)n;
+            s_req[len] = '\0';
+            hdr_end = strstr(s_req, "\r\n\r\n");
+            if (hdr_end != NULL) {
+                break;
+            }
+            if ((rtos_get_time() - start) > 3000U) {
+                break;
+            }
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+    if (hdr_end == NULL) {
+        if (len > 0) {
+            http_send_text(fd, 400, "Bad Request", "incomplete HTTP request\n");
+        }
+        return;
+    }
+
+    hdr_len = (size_t)(hdr_end - s_req) + 4U;
+    content_len = find_content_length(s_req, hdr_end);
+    if (content_len > 1024U) {
+        http_send_text(fd, 413, "Payload Too Large", "request body too large\n");
+        return;
+    }
+    have = len - hdr_len;
+    while (have < content_len && len < sizeof(s_req) - 1) {
+        int n = recv(fd, s_req + len, sizeof(s_req) - 1 - len, 0);
+        if (n > 0) {
+            len += (size_t)n;
+            have += (size_t)n;
+            s_req[len] = '\0';
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    body = NULL;
+    if (have >= content_len) {
+        body = s_req + hdr_len;
+        body[content_len] = '\0';
+    }
+
+    if (sscanf(s_req, "%7s %255s", method, target) != 2) {
+        http_send_text(fd, 400, "Bad Request", "bad request line\n");
+        return;
+    }
+    qmark = strchr(target, '?');
+    if (qmark != NULL) {
+        *qmark = '\0';
+        query = qmark + 1;
+    }
+    path = target;
+
+    if (strcmp(method, "GET") == 0 &&
+        (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+        (void)http_send_response(fd, 200, "OK", "text/html; charset=utf-8",
+                                 CONTROL_PANEL_HTML, sizeof(CONTROL_PANEL_HTML) - 1);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0) {
+        (void)http_send_response(fd, 204, "No Content", "image/x-icon", NULL, 0);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
+        handle_status(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/snapshot.bmp") == 0) {
+        handle_snapshot(fd, query);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
+        handle_files(fd);
+    } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
+               strcmp(path, "/api/cmd") == 0) {
+        handle_cmd(fd, query, body);
+    } else {
+        http_send_text(fd, 404, "Not Found", "not found\n");
+    }
+}
+
+static int http_listen_socket(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    struct sockaddr_in addr;
+
+    if (fd < 0) {
+        BK_LOGE(TAG, "socket failed: %d\r\n", errno);
+        return -1;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(CP_HTTP_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        BK_LOGE(TAG, "bind :%d failed: %d\r\n", CP_HTTP_PORT, errno);
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 3) < 0) {
+        BK_LOGE(TAG, "listen failed: %d\r\n", errno);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void http_server_task(beken_thread_arg_t arg)
+{
+    int listen_fd;
+
+    (void)arg;
+    listen_fd = http_listen_socket();
+    if (listen_fd < 0) {
+        rtos_delete_thread(NULL);
+        return;
+    }
+    BK_LOGI(TAG, "HTTP server listening on port %d\r\n", CP_HTTP_PORT);
+
+    while (1) {
+        fd_set rfds;
+        struct timeval tv;
+        struct sockaddr_in client;
+        socklen_t clen = sizeof(client);
+        int sel;
+        int fd;
+
+        FD_ZERO(&rfds);
+        FD_SET(listen_fd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        sel = select(listen_fd + 1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) {
+            if (sel < 0) {
+                rtos_delay_milliseconds(50);
+            }
+            continue;
+        }
+        fd = accept(listen_fd, (struct sockaddr *)&client, &clen);
+        if (fd < 0) {
+            rtos_delay_milliseconds(10);
+            continue;
+        }
+        {
+            struct timeval rto;
+            rto.tv_sec = 2;
+            rto.tv_usec = 0;
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
+            rto.tv_sec = 5;
+            rto.tv_usec = 0;
+            (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &rto, sizeof(rto));
+        }
+        handle_client(fd);
+        close(fd);
+
+        if (s_reboot_pending) {
+            s_reboot_pending = false;
+            BK_LOGI(TAG, "reboot requested via control panel\r\n");
+            rtos_delay_milliseconds(300);
+            bk_reboot();
+        }
+    }
+}
+
+bk_err_t control_panel_start(void)
+{
+    wifi_ap_config_t ap_cfg = WIFI_DEFAULT_AP_CONFIG();
+    netif_ip4_config_t ip_cfg;
+    netif_ip4_config_t actual;
+    uint8_t mac[6] = {0};
+    beken_thread_t thread = NULL;
+    bk_err_t ret;
+
+    if (s_started) {
+        return BK_OK;
+    }
+
+    memset(&ip_cfg, 0, sizeof(ip_cfg));
+    snprintf(ip_cfg.ip, sizeof(ip_cfg.ip), "%s", CP_AP_IP);
+    snprintf(ip_cfg.mask, sizeof(ip_cfg.mask), "%s", CP_AP_MASK);
+    snprintf(ip_cfg.gateway, sizeof(ip_cfg.gateway), "%s", CP_AP_GW);
+    snprintf(ip_cfg.dns, sizeof(ip_cfg.dns), "%s", CP_AP_GW);
+    ret = bk_netif_set_ip4_config(NETIF_IF_AP, &ip_cfg);
+    BK_LOGI(TAG, "ap ip config ret=%d\r\n", ret);
+    if (ret != BK_OK) {
+        return ret;
+    }
+
+    if (bk_wifi_ap_get_mac(mac) == BK_OK) {
+        snprintf(s_ssid, sizeof(s_ssid), CP_AP_SSID_PREFIX "-%02X%02X", mac[4], mac[5]);
+    } else {
+        snprintf(s_ssid, sizeof(s_ssid), CP_AP_SSID_PREFIX "-MUSEUM");
+    }
+    snprintf(ap_cfg.ssid, sizeof(ap_cfg.ssid), "%s", s_ssid);
+    snprintf(ap_cfg.password, sizeof(ap_cfg.password), "%s", CP_AP_PASSWORD);
+    ap_cfg.channel = CP_AP_CHANNEL;
+    ap_cfg.security = WIFI_SECURITY_WPA2_AES;
+    ap_cfg.max_con = 2;
+    ap_cfg.hidden = 0;
+    ap_cfg.acs = 0;
+    ap_cfg.disable_dns_server = 0;
+
+    ret = bk_wifi_ap_set_config(&ap_cfg);
+    BK_LOGI(TAG, "ap set_config ret=%d\r\n", ret);
+    if (ret != BK_OK) {
+        return ret;
+    }
+    ret = bk_wifi_ap_start();
+    BK_LOGI(TAG, "ap start ret=%d\r\n", ret);
+    if (ret != BK_OK) {
+        return ret;
+    }
+
+    snprintf(s_ip, sizeof(s_ip), "%s", CP_AP_IP);
+    memset(&actual, 0, sizeof(actual));
+    if (bk_netif_get_ip4_config(NETIF_IF_AP, &actual) == BK_OK &&
+        actual.ip[0] != '\0' && strcmp(actual.ip, "0.0.0.0") != 0) {
+        snprintf(s_ip, sizeof(s_ip), "%s", actual.ip);
+        BK_LOGI(TAG, "AP netif ip=%s mask=%s gw=%s\r\n", actual.ip, actual.mask, actual.gateway);
+    }
+    s_started = true;
+    BK_LOGI(TAG, "SoftAP ssid=\"%s\" password=\"%s\" url=http://%s/\r\n",
+            s_ssid, CP_AP_PASSWORD, s_ip);
+
+    ret = rtos_create_thread(&thread, BEKEN_DEFAULT_WORKER_PRIORITY, "tars_http",
+                             (beken_thread_function_t)http_server_task, 6144, NULL);
+    if (ret != BK_OK) {
+        BK_LOGE(TAG, "http thread create failed: %d\r\n", ret);
+        s_started = false;
+        return ret;
+    }
+    return BK_OK;
+}
+
+const char *control_panel_get_ssid(void)
+{
+    return s_ssid;
+}
+
+const char *control_panel_get_ip(void)
+{
+    return s_ip;
+}
+
+bool control_panel_is_started(void)
+{
+    return s_started;
+}

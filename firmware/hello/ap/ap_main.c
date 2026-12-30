@@ -7,6 +7,8 @@
 #include "media_service.h"
 #include "oled_ssd1306.h"
 #include "camera_test.h"
+#include "sdcard_test.h"
+#include "control_panel.h"
 
 #define TAG "TARS_CAM"
 
@@ -36,7 +38,14 @@ static void oled_show_camera(void)
     oled_blit_pages(camera_test_get_pages());
 
     uint32_t fps = camera_test_get_fps();
-    if (fps == 0) {
+    const char *ip = control_panel_get_ip();
+    if (control_panel_is_started() && ip != NULL && ip[0] != '\0') {
+        if (fps == 0) {
+            os_snprintf(line, sizeof(line), "%s --", ip);
+        } else {
+            os_snprintf(line, sizeof(line), "%s %ufps", ip, (unsigned int)fps);
+        }
+    } else if (fps == 0) {
         os_snprintf(line, sizeof(line), "GC2145 640x480 --");
     } else {
         os_snprintf(line, sizeof(line), "GC2145 640x480 %ufps", (unsigned int)fps);
@@ -60,6 +69,12 @@ int main(void)
 
     bk_err_t cam_ret = camera_test_start();
     BK_LOGI(TAG, "camera test start ret=%d\r\n", cam_ret);
+
+    bk_err_t sd_ret = sdcard_test_start();
+    BK_LOGI(TAG, "sdcard test start ret=%d\r\n", sd_ret);
+
+    bk_err_t net_ret = control_panel_start();
+    BK_LOGI(TAG, "control panel start ret=%d\r\n", net_ret);
 
     while (1) {
         if (oled_ok) {

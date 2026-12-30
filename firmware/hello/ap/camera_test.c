@@ -5,8 +5,10 @@
 #include <components/dvp_camera.h>
 #include <components/media_types.h>
 #include <driver/gpio.h>
+#include <driver/i2c.h>
 #include <gpio_driver.h>
 #include <os/os.h>
+#include "sys_driver.h"
 
 #include "frame_buffer.h"
 #include "oled_ssd1306.h"
@@ -26,11 +28,17 @@
  *                -> GPIO P32..P39
  *   CAM_PWDN  -> hardwired low (not a GPIO)
  */
-#define CAM_EN_GPIO     GPIO_23
-#define CAM_RST_GPIO    GPIO_22
+#define CAM_EN_GPIO      GPIO_23
+#define CAM_RST_GPIO     GPIO_22
+#define CAM_I2C_ID       0
+#define CAM_I2C_SCL_GPIO GPIO_20
+#define CAM_I2C_SDA_GPIO GPIO_21
 
-#define CAM_WIDTH       640
-#define CAM_HEIGHT      480
+/* Debug mode: keep camera rails/RST/MCLK active forever for pin measurements. */
+#define CAM_DEBUG_POWER_HOLD 0
+
+#define CAM_WIDTH       CAMERA_TEST_WIDTH
+#define CAM_HEIGHT      CAMERA_TEST_HEIGHT
 #define CAM_FPS         20
 #define CAM_FRAME_SIZE  (CAM_WIDTH * CAM_HEIGHT * 2) /* YUYV 4:2:2 */
 #define CAM_FB_COUNT    3
@@ -57,7 +65,9 @@ static uint32_t s_log_frames;
 static volatile uint8_t s_last_min;
 static volatile uint8_t s_last_max;
 static volatile uint8_t s_last_avg;
-static volatile uint32_t s_last_seq;
+static frame_buffer_t *s_capture_fb;
+static volatile bool s_capture_request;
+static volatile bool s_capture_done;
 
 static bk_err_t camera_gpio_output(gpio_id_t gpio)
 {
@@ -69,6 +79,15 @@ static bk_err_t camera_gpio_output(gpio_id_t gpio)
         .func_mode = GPIO_SECOND_FUNC_DISABLE,
     };
     return bk_gpio_set_config(gpio, &cfg);
+}
+
+/* MCLK_24M on P27: AUXS_CIS clock = 480MHz / (19 + 1) = 24MHz */
+static void camera_mclk_enable(void)
+{
+    gpio_dev_unmap(GPIO_27);
+    gpio_dev_map(GPIO_27, GPIO_DEV_CLK_AUXS_CIS);
+    sys_drv_set_auxs_cis(3, 19);
+    sys_drv_set_cis_auxs_clk_en(1);
 }
 
 static bk_err_t camera_power_on(void)
@@ -89,11 +108,83 @@ static bk_err_t camera_power_on(void)
     bk_gpio_set_output_high(CAM_EN_GPIO); /* enable 2.8V / 1.8V / 2.8V LDOs */
     rtos_delay_milliseconds(20);
 
-    bk_gpio_set_output_high(CAM_RST_GPIO); /* release active-low reset */
-    rtos_delay_milliseconds(30);
+    /* GC2145 power-on order: rails -> MCLK -> release RESET (PWDN is tied low) */
+    camera_mclk_enable();
+    rtos_delay_milliseconds(10);
 
-    BK_LOGI(TAG, "power on: EN(P23)=1 RST(P22)=1\r\n");
+    bk_gpio_set_output_high(CAM_RST_GPIO); /* release active-low reset */
+    rtos_delay_milliseconds(50);
+
     return BK_OK;
+}
+
+static void camera_i2c_scan(uint32_t baud_rate)
+{
+    static const uint8_t probe_addrs[] = {
+        0x3C, 0x3D, 0x30, 0x31, 0x21, 0x20, 0x48, 0x6C,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+    };
+    i2c_config_t i2c_cfg = {
+        .baud_rate = baud_rate,
+        .addr_mode = I2C_ADDR_MODE_7BIT,
+    };
+    uint8_t dummy = 0;
+    uint32_t found = 0;
+
+    if (bk_i2c_init(CAM_I2C_ID, &i2c_cfg) != BK_OK) {
+        BK_LOGE(TAG, "I2C0 init failed for scan\r\n");
+        return;
+    }
+
+    for (uint32_t i = 0; i < sizeof(probe_addrs); i++) {
+        uint8_t addr = probe_addrs[i];
+        if (bk_i2c_master_write(CAM_I2C_ID, addr, &dummy, 1, 20) == BK_OK) {
+            BK_LOGI(TAG, "I2C0 scan @%uHz: ACK 0x%02X\r\n",
+                    (unsigned int)baud_rate, (unsigned int)addr);
+            found++;
+        }
+    }
+    BK_LOGI(TAG, "I2C0 candidate scan @%uHz done: %u device(s)\r\n",
+            (unsigned int)baud_rate, (unsigned int)found);
+    bk_i2c_deinit(CAM_I2C_ID);
+}
+
+static void camera_i2c_probe_slow(void)
+{
+    i2c_config_t i2c_cfg = {
+        .baud_rate = 20000,
+        .addr_mode = I2C_ADDR_MODE_7BIT,
+    };
+    uint8_t dummy = 0;
+
+    if (bk_i2c_init(CAM_I2C_ID, &i2c_cfg) != BK_OK) {
+        BK_LOGE(TAG, "I2C0 init failed for 20kHz probe\r\n");
+        return;
+    }
+    bk_err_t ret = bk_i2c_master_write(CAM_I2C_ID, 0x3C, &dummy, 1, 50);
+    BK_LOGI(TAG, "I2C0 0x3C probe @20kHz: %s\r\n", (ret == BK_OK) ? "ACK" : "no ACK");
+    bk_i2c_deinit(CAM_I2C_ID);
+}
+
+static void camera_bus_idle_check(void)
+{
+    gpio_dev_unmap(CAM_I2C_SCL_GPIO);
+    gpio_dev_unmap(CAM_I2C_SDA_GPIO);
+    gpio_config_t cfg = {
+        .io_mode = GPIO_INPUT_ENABLE,
+        .pull_mode = GPIO_PULL_UP_EN,
+        .func_mode = GPIO_SECOND_FUNC_DISABLE,
+    };
+    bk_gpio_set_config(CAM_I2C_SCL_GPIO, &cfg);
+    bk_gpio_set_config(CAM_I2C_SDA_GPIO, &cfg);
+    rtos_delay_milliseconds(1);
+    BK_LOGI(TAG, "I2C0 idle levels: SCL(P20)=%u SDA(P21)=%u\r\n",
+            (unsigned int)bk_gpio_get_input(CAM_I2C_SCL_GPIO),
+            (unsigned int)bk_gpio_get_input(CAM_I2C_SDA_GPIO));
+    BK_LOGI(TAG, "ctrl levels: RST(P22)=%u EN(P23)=%u\r\n",
+            (unsigned int)bk_gpio_get_input(CAM_RST_GPIO),
+            (unsigned int)bk_gpio_get_input(CAM_EN_GPIO));
 }
 
 static frame_buffer_t *cam_fb_alloc(image_format_t format, uint32_t size)
@@ -221,10 +312,18 @@ static void cam_frame_complete(image_format_t format, frame_buffer_t *frame, int
     }
 
     if (result == 0 && format == IMAGE_YUV && frame->frame != NULL) {
+        if (s_capture_request && !s_capture_done && s_capture_fb != NULL &&
+            frame->length >= CAM_FRAME_SIZE) {
+            memcpy(s_capture_fb->frame, frame->frame, CAM_FRAME_SIZE);
+            s_capture_fb->width = CAM_WIDTH;
+            s_capture_fb->height = CAM_HEIGHT;
+            s_capture_fb->length = CAM_FRAME_SIZE;
+            s_capture_done = true;
+            s_capture_request = false;
+        }
         cam_process_preview(frame->frame);
         s_has_frame = true;
         s_frame_count++;
-        s_last_seq = frame->sequence;
     } else {
         s_err_count++;
     }
@@ -239,11 +338,6 @@ static void cam_frame_complete(image_format_t format, frame_buffer_t *frame, int
         s_fps = (dt > 0) ? (df * 1000U / dt) : 0;
         s_log_frames = s_frame_count;
         s_log_time = now;
-        BK_LOGI(TAG, "frames=%u fps=%u seq=%u len=%u fmt=%d Y[min=%u max=%u avg=%u] err=%u\r\n",
-                (unsigned int)s_frame_count, (unsigned int)s_fps,
-                (unsigned int)s_last_seq, (unsigned int)frame->length,
-                (int)frame->fmt, s_last_min, s_last_max, s_last_avg,
-                (unsigned int)s_err_count);
     }
 
     cam_fb_release(frame);
@@ -261,11 +355,21 @@ bk_err_t camera_test_start(void)
         return ret;
     }
 
-    bk_dvp_config_t cfg = {0};
-    cfg.i2c_config.id = 0;
-    cfg.i2c_config.scl_pin = 20;
-    cfg.i2c_config.sda_pin = 21;
-    cfg.i2c_config.baud_rate = 100000;
+#if CAM_DEBUG_POWER_HOLD
+    /* Debug hold: EN/RST/MCLK/PWDN stay active forever so rails and pins can be measured. */
+    BK_LOGI(TAG, "DEBUG POWER HOLD: EN(P23)=1 RST(P22)=1 MCLK(P27)=24MHz, power stays ON, no camera probe\r\n");
+    while (1) {
+        rtos_delay_milliseconds(1000);
+    }
+    return BK_OK;
+#endif
+
+    /* bk_dvp keeps this pointer for the lifetime of the handle, so it must be static. */
+    static bk_dvp_config_t cfg;
+    cfg.i2c_config.id = CAM_I2C_ID;
+    cfg.i2c_config.scl_pin = CAM_I2C_SCL_GPIO;
+    cfg.i2c_config.sda_pin = CAM_I2C_SDA_GPIO;
+    cfg.i2c_config.baud_rate = 50000;
     cfg.i2c_config.flags = 0;
 
     /* CAM_RST / CAM_EN are controlled manually above */
@@ -294,11 +398,17 @@ bk_err_t camera_test_start(void)
         .complete = cam_frame_complete,
     };
 
-    BK_LOGI(TAG, "GC2145 open: I2C0 P20/P21 RST P22 EN P23 %ux%u %ufps YUV\r\n",
-            CAM_WIDTH, CAM_HEIGHT, CAM_FPS);
     ret = bk_dvp_open(&s_cam_handle, &cfg, &cbs, NULL);
-    BK_LOGI(TAG, "bk_dvp_open ret=%d\r\n", ret);
     if (ret != BK_OK) {
+        /* bk_dvp_open error path deinit'd I2C0 and disabled MCLK; restore MCLK
+         * before probing the bus, then power the camera off before returning. */
+        BK_LOGE(TAG, "camera init failed, running I2C diagnostics\r\n");
+        camera_mclk_enable();
+        rtos_delay_milliseconds(5);
+        camera_i2c_scan(100000);
+        camera_i2c_probe_slow();
+        camera_bus_idle_check();
+
         /* Do not leave a miswired/unresponsive camera powered indefinitely. */
         bk_gpio_set_output_low(CAM_RST_GPIO);
         bk_gpio_set_output_low(CAM_EN_GPIO);
@@ -306,8 +416,41 @@ bk_err_t camera_test_start(void)
         return ret;
     }
 
+    s_capture_fb = frame_buffer_display_malloc(CAM_FRAME_SIZE);
+    if (s_capture_fb == NULL) {
+        BK_LOGE(TAG, "capture buffer alloc failed\r\n");
+    }
+
     s_ready = true;
     return BK_OK;
+}
+
+bool camera_test_capture_frame(uint32_t timeout_ms)
+{
+    if (!s_ready || s_capture_fb == NULL) {
+        return false;
+    }
+
+    s_capture_done = false;
+    s_capture_request = true;
+
+    uint32_t start = rtos_get_time();
+    while (!s_capture_done) {
+        if ((rtos_get_time() - start) >= timeout_ms) {
+            s_capture_request = false;
+            return false;
+        }
+        rtos_delay_milliseconds(5);
+    }
+    return true;
+}
+
+const uint8_t *camera_test_get_capture_yuyv(void)
+{
+    if (s_capture_fb == NULL || !s_capture_done) {
+        return NULL;
+    }
+    return s_capture_fb->frame;
 }
 
 bool camera_test_is_ready(void)
