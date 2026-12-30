@@ -169,6 +169,14 @@ void oled_clear(void)
     memset(s_framebuffer, 0, sizeof(s_framebuffer));
 }
 
+void oled_blit_pages(const uint8_t *pages)
+{
+    if (pages == NULL) {
+        return;
+    }
+    memcpy(s_framebuffer, pages, sizeof(s_framebuffer));
+}
+
 void oled_draw_string(uint8_t x, uint8_t y, const char *text, uint8_t scale)
 {
     if (text == NULL) {
