@@ -12,6 +12,7 @@
 
 #include "frame_buffer.h"
 #include "oled_ssd1306.h"
+#include "yuv_layout.h"
 
 #define TAG "CAM_TEST"
 
@@ -258,15 +259,21 @@ static void cam_process_preview(const uint8_t *yuyv)
     uint32_t sum = 0;
     uint8_t ymin = 255;
     uint8_t ymax = 0;
+    yuv_layout_t layout;
 
-    /* YUV_BUF stores GC2145 YUYV as big-endian halfwords (UYVY bytes):
-     * byte 0 = U, byte 1 = Y0, byte 2 = V, byte 3 = Y1, so luma is at odd bytes. */
+    /* Refresh layout auto-detection on the first frame and periodically. */
+    if ((s_frame_count % 200U) == 0U) {
+        yuv_stats_t st;
+        yuv_layout_analyze(yuyv, CAM_WIDTH, CAM_HEIGHT, &st, true);
+    }
+    layout = yuv_layout_active();
+
     for (uint32_t py = 0; py < PREVIEW_H; py++) {
         uint32_t sy = (py * CAM_HEIGHT) / PREVIEW_H;
         const uint8_t *row = yuyv + (uint32_t)sy * CAM_WIDTH * 2;
         for (uint32_t px = 0; px < PREVIEW_W; px++) {
             uint32_t sx = (px * CAM_WIDTH) / PREVIEW_W;
-            uint8_t y = row[sx * 2 + 1];
+            uint8_t y = yuv_layout_luma_at(row, sx, layout);
             s_luma[py * PREVIEW_W + px] = y;
             sum += y;
             if (y < ymin) {
@@ -477,4 +484,47 @@ uint32_t camera_test_get_frame_count(void)
 uint32_t camera_test_get_fps(void)
 {
     return s_fps;
+}
+
+bk_err_t camera_test_read_reg(uint8_t page, uint8_t reg, uint8_t *val)
+{
+    dvp_sensor_reg_val_t rv;
+    bk_err_t ret;
+
+    if (!s_ready || val == NULL) {
+        return BK_FAIL;
+    }
+    rv.reg = 0xFE;
+    rv.val = page;
+    ret = bk_dvp_sensor_write_register(s_cam_handle, &rv);
+    if (ret != BK_OK) {
+        return ret;
+    }
+    rv.reg = reg;
+    rv.val = 0;
+    ret = bk_dvp_sensor_read_register(s_cam_handle, &rv);
+    if (ret != BK_OK) {
+        return ret;
+    }
+    *val = (uint8_t)rv.val;
+    return BK_OK;
+}
+
+bk_err_t camera_test_write_reg(uint8_t page, uint8_t reg, uint8_t val)
+{
+    dvp_sensor_reg_val_t rv;
+    bk_err_t ret;
+
+    if (!s_ready) {
+        return BK_FAIL;
+    }
+    rv.reg = 0xFE;
+    rv.val = page;
+    ret = bk_dvp_sensor_write_register(s_cam_handle, &rv);
+    if (ret != BK_OK) {
+        return ret;
+    }
+    rv.reg = reg;
+    rv.val = val;
+    return bk_dvp_sensor_write_register(s_cam_handle, &rv);
 }

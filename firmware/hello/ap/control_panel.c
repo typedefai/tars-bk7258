@@ -17,6 +17,7 @@
 #include "camera_test.h"
 #include "control_panel_ui.h"
 #include "sdcard_test.h"
+#include "yuv_layout.h"
 
 #define TAG "TARS_NET"
 
@@ -245,35 +246,6 @@ static void bmp_put_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
-static uint8_t clamp_u8(int v)
-{
-    if (v < 0) {
-        return 0;
-    }
-    if (v > 255) {
-        return 255;
-    }
-    return (uint8_t)v;
-}
-
-static void yuv_pair_to_bgr(uint8_t *dst0, uint8_t *dst1,
-                            int y0, int y1, int u, int v)
-{
-    int r0 = y0 + ((1436 * v) >> 10);
-    int g0 = y0 - ((352 * u + 731 * v) >> 10);
-    int b0 = y0 + ((1814 * u) >> 10);
-    int r1 = y1 + ((1436 * v) >> 10);
-    int g1 = y1 - ((352 * u + 731 * v) >> 10);
-    int b1 = y1 + ((1814 * u) >> 10);
-
-    dst0[0] = clamp_u8(b0);
-    dst0[1] = clamp_u8(g0);
-    dst0[2] = clamp_u8(r0);
-    dst1[0] = clamp_u8(b1);
-    dst1[1] = clamp_u8(g1);
-    dst1[2] = clamp_u8(r1);
-}
-
 static void out_printf(char *out, size_t out_len, size_t *used, const char *fmt, ...)
 {
     va_list ap;
@@ -313,6 +285,9 @@ static void handle_status(int fd)
                  "\"sd_cluster_kb\":%u,"
                  "\"ap_ssid\":\"%s\","
                  "\"ap_ip\":\"%s\","
+                 "\"yuv_layout\":\"%s\","
+                 "\"yuv_layout_detected\":\"%s\","
+                 "\"yuv_layout_override\":\"%s\","
                  "\"uptime_ms\":%u}\n",
                  camera_test_is_ready() ? "true" : "false",
                  camera_test_has_frame() ? "true" : "false",
@@ -324,6 +299,9 @@ static void handle_status(int fd)
                  (unsigned int)cluster_kb,
                  s_ssid,
                  s_ip,
+                 yuv_layout_name(yuv_layout_active()),
+                 yuv_layout_name(yuv_layout_auto_detected()),
+                 yuv_layout_name(yuv_layout_override()),
                  (unsigned int)rtos_get_time());
     if (n > 0) {
         if ((size_t)n >= sizeof(s_resp)) {
@@ -339,7 +317,7 @@ static void handle_files(int fd)
     (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8", s_files, n);
 }
 
-static bool send_bmp_snapshot(int fd, int step)
+static bool send_bmp_snapshot(int fd, int step, yuv_layout_t layout)
 {
     const uint8_t *yuyv = camera_test_get_capture_yuyv();
     uint8_t hdr[54] = {0};
@@ -395,10 +373,7 @@ static bool send_bmp_snapshot(int fd, int step)
         uint8_t *dst = s_bmp_row;
         for (uint32_t k = 0; k < out_pairs; k++) {
             const uint8_t *p = src_row + (size_t)k * (uint32_t)step * 4U;
-            /* GC2145 outputs YUYV, but BK7258 YUV_BUF stores sensor data in
-             * big-endian 16-bit halfwords, so the frame bytes are UYVY:
-             * [U, Y0, V, Y1]. */
-            yuv_pair_to_bgr(dst, dst + 3, p[1], p[3], (int)p[0] - 128, (int)p[2] - 128);
+            yuv_pair_to_bgr_layout(dst, dst + 3, p, layout);
             dst += 6;
         }
         if (!http_send_all(fd, s_bmp_row, row_size)) {
@@ -412,6 +387,9 @@ static void handle_snapshot(int fd, const char *query)
 {
     int step = 2;
     char sz[16];
+    char fmt[16];
+    const char *fmt_name = NULL;
+    yuv_layout_t layout;
 
     if (!camera_test_is_ready()) {
         http_send_text(fd, 503, "Service Unavailable", "camera not ready\n");
@@ -426,11 +404,75 @@ static void handle_snapshot(int fd, const char *query)
             step = 2;
         }
     }
+    if (query_get_param(query, "fmt", fmt, sizeof(fmt), false)) {
+        fmt_name = fmt;
+    }
+    layout = yuv_layout_resolve(fmt_name);
     if (!camera_test_capture_frame(1500)) {
         http_send_text(fd, 503, "Service Unavailable", "camera capture timeout\n");
         return;
     }
-    (void)send_bmp_snapshot(fd, step);
+    (void)send_bmp_snapshot(fd, step, layout);
+}
+
+static void handle_yuvstats(int fd)
+{
+    yuv_stats_t st;
+    const uint8_t *yuyv;
+    const uint8_t *row;
+    const uint8_t *sp;
+    char sample[33];
+    static const char hex[] = "0123456789abcdef";
+    int n;
+
+    if (!camera_test_is_ready()) {
+        http_send_text(fd, 503, "Service Unavailable", "camera not ready\n");
+        return;
+    }
+    if (!camera_test_capture_frame(1500)) {
+        http_send_text(fd, 503, "Service Unavailable", "camera capture timeout\n");
+        return;
+    }
+    yuyv = camera_test_get_capture_yuyv();
+    if (yuyv == NULL) {
+        http_send_text(fd, 503, "Service Unavailable", "no capture frame\n");
+        return;
+    }
+    memset(&st, 0, sizeof(st));
+    yuv_layout_analyze(yuyv, CAMERA_TEST_WIDTH, CAMERA_TEST_HEIGHT, &st, true);
+    row = yuyv + (size_t)(CAMERA_TEST_HEIGHT / 2U) * CAMERA_TEST_WIDTH * 2U;
+    sp = row + 640U;
+    for (int i = 0; i < 16; i++) {
+        sample[i * 2] = hex[sp[i] >> 4];
+        sample[i * 2 + 1] = hex[sp[i] & 0x0F];
+    }
+    sample[32] = '\0';
+    n = snprintf(s_resp, sizeof(s_resp),
+                 "{\"active\":\"%s\",\"auto\":\"%s\",\"override\":\"%s\",\"detected\":\"%s\","
+                 "\"diff\":[%u,%u,%u,%u],"
+                 "\"mean\":[%u,%u,%u,%u],"
+                 "\"min\":[%u,%u,%u,%u],"
+                 "\"max\":[%u,%u,%u,%u],"
+                 "\"sample_row\":%u,\"sample_offset\":640,\"sample_hex\":\"%s\"}\n",
+                 yuv_layout_name(yuv_layout_active()),
+                 yuv_layout_name(yuv_layout_auto_detected()),
+                 yuv_layout_name(yuv_layout_override()),
+                 yuv_layout_name(st.detected),
+                 (unsigned int)st.diff[0], (unsigned int)st.diff[1],
+                 (unsigned int)st.diff[2], (unsigned int)st.diff[3],
+                 (unsigned int)st.mean[0], (unsigned int)st.mean[1],
+                 (unsigned int)st.mean[2], (unsigned int)st.mean[3],
+                 (unsigned int)st.min[0], (unsigned int)st.min[1],
+                 (unsigned int)st.min[2], (unsigned int)st.min[3],
+                 (unsigned int)st.max[0], (unsigned int)st.max[1],
+                 (unsigned int)st.max[2], (unsigned int)st.max[3],
+                 (unsigned int)(CAMERA_TEST_HEIGHT / 2U), sample);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(s_resp)) {
+            n = (int)sizeof(s_resp) - 1;
+        }
+        (void)http_send_response(fd, 200, "OK", "application/json", s_resp, (size_t)n);
+    }
 }
 
 static void execute_command(char *cmd, char *out, size_t out_len)
@@ -463,6 +505,8 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  status               camera / SD / WiFi status\n"
                    "  ls                   list files on the SD card (1:/)\n"
                    "  capture [name]       capture 640x480 BMP to SD (default CAP_0001.BMP)\n"
+                   "  layout [name]        show/set YUV layout (auto/yuyv/yvyu/uyvy/vyuy/yyuv/uvyy)\n"
+                   "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
         uint32_t total = 0;
@@ -502,6 +546,52 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                        name, (unsigned int)size);
         } else {
             out_printf(out, out_len, &used, "ERR: capture failed (camera/SD/filename)\n");
+        }
+    } else if (strcmp(cmd, "layout") == 0) {
+        if (arg[0] == '\0') {
+            out_printf(out, out_len, &used,
+                       "layout: active=%s auto=%s override=%s\n"
+                       "usage: layout auto|yuyv|yvyu|uyvy|vyuy|yyuv|uvyy\n",
+                       yuv_layout_name(yuv_layout_active()),
+                       yuv_layout_name(yuv_layout_auto_detected()),
+                       yuv_layout_name(yuv_layout_override()));
+        } else {
+            yuv_layout_t l = YUV_LAYOUT_AUTO;
+            if (!yuv_layout_parse(arg, &l)) {
+                out_printf(out, out_len, &used, "ERR: unknown layout '%s'\n", arg);
+            } else {
+                yuv_layout_set_override(l);
+                out_printf(out, out_len, &used, "OK: layout active=%s auto=%s override=%s\n",
+                           yuv_layout_name(yuv_layout_active()),
+                           yuv_layout_name(yuv_layout_auto_detected()),
+                           yuv_layout_name(yuv_layout_override()));
+            }
+        }
+    } else if (strcmp(cmd, "camreg") == 0 || strcmp(cmd, "reg") == 0) {
+        unsigned int page = 0;
+        unsigned int reg = 0;
+        unsigned int val = 0;
+        int cnt = sscanf(arg, "%i %i %i", &page, &reg, &val);
+        uint8_t rv = 0;
+        if (cnt == 2) {
+            if (camera_test_read_reg((uint8_t)page, (uint8_t)reg, &rv) == BK_OK) {
+                out_printf(out, out_len, &used,
+                           "OK: page=%u reg=0x%02X val=0x%02X (%u)\n",
+                           page, reg & 0xFF, rv, rv);
+            } else {
+                out_printf(out, out_len, &used, "ERR: read failed\n");
+            }
+        } else if (cnt == 3) {
+            bk_err_t ret = camera_test_write_reg((uint8_t)page, (uint8_t)reg, (uint8_t)val);
+            if (ret == BK_OK && camera_test_read_reg((uint8_t)page, (uint8_t)reg, &rv) == BK_OK) {
+                out_printf(out, out_len, &used,
+                           "OK: wrote page=%u reg=0x%02X val=0x%02X, readback=0x%02X\n",
+                           page, reg & 0xFF, val & 0xFF, rv);
+            } else {
+                out_printf(out, out_len, &used, "ERR: write failed (%d)\n", ret);
+            }
+        } else {
+            out_printf(out, out_len, &used, "usage: camreg <page> <reg> [value]\n");
         }
     } else if (strcmp(cmd, "reboot") == 0 || strcmp(cmd, "reset") == 0) {
         s_reboot_pending = true;
@@ -646,6 +736,8 @@ static void handle_client(int fd)
         handle_status(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/snapshot.bmp") == 0) {
         handle_snapshot(fd, query);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/yuvstats") == 0) {
+        handle_yuvstats(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&

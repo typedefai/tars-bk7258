@@ -23,8 +23,9 @@
 > - SDK `bk_dvp` 驱动开启 DVP_CAMERA/YUV_BUF/GC2145 时需要同时开启 CONFIG_H264 与
 >   CONFIG_JPEGENC_HW 才能通过链接（当前仅用 YUV 模式）
 > - YUV 帧缓冲从 PSRAM_YUV/Display slab 分配 3 帧（640x480x2 = 614400 B/帧）
-> - GC2145 总线输出 YUYV，但 BK7258 YUV_BUF 按大端 16-bit 半字写入内存，
->   帧缓冲字节序实际为 UYVY（`[U, Y0, V, Y1]`）；BMP/OLED 取 Y 与 UV 时按此解析
+> - GC2145 总线输出 YUYV；BK7258 YUV_BUF 大端模式下帧缓冲字节序可能不是标准
+>   YUYV，固件用 `ap/yuv_layout.c` 自动检测亮度槽位，并支持页面/命令 `layout`
+>   手动切换 YUYV/YVYU/UYVY/VYUY/YYUV/UVYY；BMP 与 OLED 共用同一解析
 >
 ## 硬件对应
 
@@ -89,6 +90,7 @@ OLED 状态行 : 192.168.10.1 20fps
 - 查看摄像头状态（fps、帧数）、SD 卡挂载/容量、AP SSID/IP 与运行时间
 - 查看 SD 卡根目录文件列表
 - 抓拍 640x480 BMP 保存到 TF 卡，或通过命令台发送命令
+- 摄像头 YUV 字节序自动检测 + 页面 `YUV auto/...` 手动切换；`YUV stats` 输出各字节槽位统计与中心行原始字节，便于定位颜色/字节序问题
 
 命令台 / 命令行支持：
 
@@ -97,6 +99,8 @@ help                 显示命令帮助
 status               摄像头 / SD 卡 / WiFi 状态
 ls                   列出 SD 卡根目录文件
 capture [name]       抓拍 640x480 BMP 保存到 1:/（默认 CAP_0001.BMP 递增）
+layout [name]        查看/设置 YUV 字节序（auto/yuyv/yvyu/uyvy/vyuy/yyuv/uvyy）
+camreg <p> <r> [v]   读/写 GC2145 寄存器（page/reg/value）
 reboot               重启开发板
 ```
 
@@ -129,7 +133,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-0ff2751ec7f559c9869066c5fe8f14dfeaa64cd61b21dd47f2d6f28f73aee981
+dcf66cb3a2c3e6d82fa42ec7d84cd2d83261bf9c42b2d71bc368e557e35bed93
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出
@@ -178,6 +182,7 @@ build/bk7258/hello/package/all-app.bin
 - `ap/camera_test.c` / `camera_test.h`：GC2145 上电/复位、`bk_dvp_open` 初始化、
   帧缓冲池管理、YUYV 下采样黑白预览、帧率统计（静默）以及单帧抓拍缓存接口。
 - `ap/sdcard_test.c` / `sdcard_test.h`：TF 卡 SDIO 4-bit 初始化（FATFS 挂载 `1:`）、SD_DET 检查、卡信息/容量/剩余空间、根目录枚举、`TARS_SD.TXT` 写读校验，并抓拍一帧保存为 `1:/TARS_CAP.BMP`，串口标签 `SD_TEST`。
+- `ap/yuv_layout.c` / `yuv_layout.h`：YUV422（YUYV/YVYU/UYVY/VYUY/YYUV/UVYY）字节序解析与转换、亮度槽位自动检测、字节槽位统计（供 OLED/BMP/HTTP 快照共用）。
 - `ap/mic_test.c` / `ap/speaker_test.c`：已实现的 PDM 双麦 5 s 录放回环（当前版本不启动，保留待集成）。
 - `ap/tars_voice_pcm.c` / `.h`：早期内嵌测试语音，当前不参与编译。
 - `ap/oled_ssd1306.c` / `oled_ssd1306.h`：新增 `oled_blit_pages()` 用于写入整屏预览页缓冲。

@@ -11,6 +11,7 @@
 #include "camera_test.h"
 #include "diskio.h"
 #include "ff.h"
+#include "yuv_layout.h"
 
 #define TAG "SD_TEST"
 
@@ -126,41 +127,13 @@ static void bmp_put_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
-static uint8_t clamp_u8(int v)
-{
-    if (v < 0) {
-        return 0;
-    }
-    if (v > 255) {
-        return 255;
-    }
-    return (uint8_t)v;
-}
-
-static void yuv_pair_to_bgr(uint8_t *dst0, uint8_t *dst1,
-                            int y0, int y1, int u, int v)
-{
-    int r0 = y0 + ((1436 * v) >> 10);
-    int g0 = y0 - ((352 * u + 731 * v) >> 10);
-    int b0 = y0 + ((1814 * u) >> 10);
-    int r1 = y1 + ((1436 * v) >> 10);
-    int g1 = y1 - ((352 * u + 731 * v) >> 10);
-    int b1 = y1 + ((1814 * u) >> 10);
-
-    dst0[0] = clamp_u8(b0);
-    dst0[1] = clamp_u8(g0);
-    dst0[2] = clamp_u8(r0);
-    dst1[0] = clamp_u8(b1);
-    dst1[1] = clamp_u8(g1);
-    dst1[2] = clamp_u8(r1);
-}
-
 static bool sdcard_save_camera_bmp(const char *path, const uint8_t *yuyv,
                                    uint32_t *out_size)
 {
     uint8_t header[54] = {0};
     UINT written = 0;
     bool ok = true;
+    yuv_layout_t layout = yuv_layout_active();
 
     header[0] = 'B';
     header[1] = 'M';
@@ -191,15 +164,9 @@ static bool sdcard_save_camera_bmp(const char *path, const uint8_t *yuyv,
     for (int y = CAMERA_TEST_HEIGHT - 1; ok && y >= 0; y--) {
         const uint8_t *src = yuyv + (uint32_t)y * CAMERA_TEST_WIDTH * 2;
         for (uint32_t x = 0; x < CAMERA_TEST_WIDTH; x += 2) {
-            /* YUV_BUF stores GC2145 YUYV as big-endian halfwords (UYVY bytes):
-             * [U, Y0, V, Y1]. */
-            int u = (int)src[0] - 128;
-            int y0 = src[1];
-            int v = (int)src[2] - 128;
-            int y1 = src[3];
+            yuv_pair_to_bgr_layout(&s_bmp_row[x * 3], &s_bmp_row[(x + 1) * 3],
+                                   src, layout);
             src += 4;
-            yuv_pair_to_bgr(&s_bmp_row[x * 3], &s_bmp_row[(x + 1) * 3],
-                            y0, y1, u, v);
         }
         fr = f_write(&s_file, s_bmp_row, sizeof(s_bmp_row), &written);
         if (fr != FR_OK || written != sizeof(s_bmp_row)) {
