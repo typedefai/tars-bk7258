@@ -23,9 +23,10 @@
 > - SDK `bk_dvp` 驱动开启 DVP_CAMERA/YUV_BUF/GC2145 时需要同时开启 CONFIG_H264 与
 >   CONFIG_JPEGENC_HW 才能通过链接（当前仅用 YUV 模式）
 > - YUV 帧缓冲从 PSRAM_YUV/Display slab 分配 3 帧（640x480x2 = 614400 B/帧）
-> - GC2145 总线输出 YUYV；BK7258 YUV_BUF 大端模式下帧缓冲字节序可能不是标准
->   YUYV，固件用 `ap/yuv_layout.c` 自动检测亮度槽位，并支持页面/命令 `layout`
->   手动切换 YUYV/YVYU/UYVY/VYUY/YYUV/UVYY；BMP 与 OLED 共用同一解析
+> - GC2145 总线输出 YUYV；BK7258 YUV_BUF 大端模式实际按 `[V, Y0, U, Y1]`
+>   （VYUY / Cr Y Cb Y）存入帧缓冲（用 SDK encoder_example 的 YUYV 大端测试图验证，
+>   只有按 VYUY 解析时肤色/白墙颜色正常）。固件默认使用 VYUY，并保留页面/命令
+>   `layout` 手动切换 YUYV/YVYU/UYVY/VYUY/YYUV/UVYY；BMP 与 OLED 共用同一解析
 >
 ## 硬件对应
 
@@ -90,7 +91,7 @@ OLED 状态行 : 192.168.10.1 20fps
 - 查看摄像头状态（fps、帧数）、SD 卡挂载/容量、AP SSID/IP 与运行时间
 - 查看 SD 卡根目录文件列表
 - 抓拍 640x480 BMP 保存到 TF 卡，或通过命令台发送命令
-- 摄像头 YUV 字节序自动检测 + 页面 `YUV auto/...` 手动切换；`YUV stats` 会抓一帧把各字节槽位统计与中心行原始字节打印到串口日志（`TARS_NET` 标签 `yuvstats:`），自动布局切换也会打印 `YUV_LAY` 日志；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
+- 摄像头 YUV 字节序默认 VYUY + 页面 `YUV auto/...` 手动切换；`YUV stats` 会抓一帧把各字节槽位统计与中心行原始字节打印到串口日志（`TARS_NET` 标签 `yuvstats:`）；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
 
 命令台 / 命令行支持：
 
@@ -133,7 +134,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-42daa2119cb1517fe6bbf5bee1342609d3296434138b2acf31905c043606e9da
+23f2195c668fb24fdee4484a66a52d0c144ae4294ff3d957e7779d53892a6fbc
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出

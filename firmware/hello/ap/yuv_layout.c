@@ -1,9 +1,6 @@
 #include "yuv_layout.h"
 
 #include <string.h>
-#include <components/log.h>
-
-#define TAG "YUV_LAY"
 
 typedef struct {
     uint8_t y0;
@@ -22,7 +19,11 @@ static const yuv_offsets_t s_offsets[] = {
     [YUV_LAYOUT_UVYY] = {2, 3, 0, 1},
 };
 
-static yuv_layout_t s_auto = YUV_LAYOUT_UYVY;
+/* Verified against the SDK's encoder_example YUYV big-endian test frame:
+ * BK7258 DVP/YUV_BUF stores GC2145 YUYV as VYUY bytes [V, Y0, U, Y1]
+ * (Cr, Y0, Cb, Y1). Keep this fixed default; auto byte-position detection is
+ * unreliable on scenes whose chroma varies more than luma. */
+static yuv_layout_t s_auto = YUV_LAYOUT_VYUY;
 static yuv_layout_t s_override = YUV_LAYOUT_AUTO;
 
 const char *yuv_layout_name(yuv_layout_t layout)
@@ -163,36 +164,19 @@ void yuv_layout_analyze(const uint8_t *frame, uint32_t width, uint32_t height,
     uint32_t score_yyuv = stats->diff[0] + stats->diff[1]; /* luma at 0,1 */
     uint32_t score_uvyy = stats->diff[2] + stats->diff[3]; /* luma at 2,3 */
 
-    uint32_t best = score_yuyv;
-    uint32_t second = 0;
-    detected = YUV_LAYOUT_YUYV;
     uint32_t scores[4] = {score_yuyv, score_uyvy, score_yyuv, score_uvyy};
-    yuv_layout_t layouts[4] = {YUV_LAYOUT_YUYV, YUV_LAYOUT_UYVY,
+    /* Luma at 1,3 corresponds to the BK big-endian YUYV storage order (VYUY). */
+    yuv_layout_t layouts[4] = {YUV_LAYOUT_YUYV, YUV_LAYOUT_VYUY,
                                YUV_LAYOUT_YYUV, YUV_LAYOUT_UVYY};
+    int best_i = 0;
     for (int i = 1; i < 4; i++) {
-        if (scores[i] > best) {
-            second = best;
-            best = scores[i];
-            detected = layouts[i];
-        } else if (scores[i] > second) {
-            second = scores[i];
+        if (scores[i] > scores[best_i]) {
+            best_i = i;
         }
     }
+    detected = layouts[best_i];
     stats->detected = detected;
-
-    /* Only update when one pairing clearly dominates; otherwise keep the last
-     * confident detection (a flat scene has little luma/chroma distinction). */
-    if (update_auto && best > 0 && best * 10U >= second * 11U) {
-        if (s_auto != detected) {
-            BK_LOGI(TAG, "auto layout %s -> %s diff=%u,%u,%u,%u mean=%u,%u,%u,%u\r\n",
-                    yuv_layout_name(s_auto), yuv_layout_name(detected),
-                    (unsigned int)stats->diff[0], (unsigned int)stats->diff[1],
-                    (unsigned int)stats->diff[2], (unsigned int)stats->diff[3],
-                    (unsigned int)stats->mean[0], (unsigned int)stats->mean[1],
-                    (unsigned int)stats->mean[2], (unsigned int)stats->mean[3]);
-        }
-        s_auto = detected;
-    }
+    (void)update_auto;
 }
 
 uint8_t yuv_layout_luma_at(const uint8_t *row, uint32_t x, yuv_layout_t layout)

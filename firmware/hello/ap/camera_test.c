@@ -259,14 +259,7 @@ static void cam_process_preview(const uint8_t *yuyv)
     uint32_t sum = 0;
     uint8_t ymin = 255;
     uint8_t ymax = 0;
-    yuv_layout_t layout;
-
-    /* Refresh layout auto-detection on the first frame and periodically. */
-    if ((s_frame_count % 200U) == 0U) {
-        yuv_stats_t st;
-        yuv_layout_analyze(yuyv, CAM_WIDTH, CAM_HEIGHT, &st, true);
-    }
-    layout = yuv_layout_active();
+    yuv_layout_t layout = yuv_layout_active();
 
     for (uint32_t py = 0; py < PREVIEW_H; py++) {
         uint32_t sy = (py * CAM_HEIGHT) / PREVIEW_H;
