@@ -395,7 +395,10 @@ static bool send_bmp_snapshot(int fd, int step)
         uint8_t *dst = s_bmp_row;
         for (uint32_t k = 0; k < out_pairs; k++) {
             const uint8_t *p = src_row + (size_t)k * (uint32_t)step * 4U;
-            yuv_pair_to_bgr(dst, dst + 3, p[0], p[2], (int)p[1] - 128, (int)p[3] - 128);
+            /* GC2145 outputs YUYV, but BK7258 YUV_BUF stores sensor data in
+             * big-endian 16-bit halfwords, so the frame bytes are UYVY:
+             * [U, Y0, V, Y1]. */
+            yuv_pair_to_bgr(dst, dst + 3, p[1], p[3], (int)p[0] - 128, (int)p[2] - 128);
             dst += 6;
         }
         if (!http_send_all(fd, s_bmp_row, row_size)) {

@@ -23,6 +23,8 @@
 > - SDK `bk_dvp` 驱动开启 DVP_CAMERA/YUV_BUF/GC2145 时需要同时开启 CONFIG_H264 与
 >   CONFIG_JPEGENC_HW 才能通过链接（当前仅用 YUV 模式）
 > - YUV 帧缓冲从 PSRAM_YUV/Display slab 分配 3 帧（640x480x2 = 614400 B/帧）
+> - GC2145 总线输出 YUYV，但 BK7258 YUV_BUF 按大端 16-bit 半字写入内存，
+>   帧缓冲字节序实际为 UYVY（`[U, Y0, V, Y1]`）；BMP/OLED 取 Y 与 UV 时按此解析
 >
 ## 硬件对应
 
@@ -127,7 +129,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-28d914d5e757c3e57c733d6faf912a21cc13094c2852f97a180228b51b19cfdc
+0ff2751ec7f559c9869066c5fe8f14dfeaa64cd61b21dd47f2d6f28f73aee981
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出

@@ -259,13 +259,14 @@ static void cam_process_preview(const uint8_t *yuyv)
     uint8_t ymin = 255;
     uint8_t ymax = 0;
 
-    /* YUYV: byte 0 = Y0, byte 1 = U, byte 2 = Y1, byte 3 = V */
+    /* YUV_BUF stores GC2145 YUYV as big-endian halfwords (UYVY bytes):
+     * byte 0 = U, byte 1 = Y0, byte 2 = V, byte 3 = Y1, so luma is at odd bytes. */
     for (uint32_t py = 0; py < PREVIEW_H; py++) {
         uint32_t sy = (py * CAM_HEIGHT) / PREVIEW_H;
         const uint8_t *row = yuyv + (uint32_t)sy * CAM_WIDTH * 2;
         for (uint32_t px = 0; px < PREVIEW_W; px++) {
             uint32_t sx = (px * CAM_WIDTH) / PREVIEW_W;
-            uint8_t y = row[sx * 2];
+            uint8_t y = row[sx * 2 + 1];
             s_luma[py * PREVIEW_W + px] = y;
             sum += y;
             if (y < ymin) {

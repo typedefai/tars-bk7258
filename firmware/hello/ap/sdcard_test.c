@@ -191,10 +191,12 @@ static bool sdcard_save_camera_bmp(const char *path, const uint8_t *yuyv,
     for (int y = CAMERA_TEST_HEIGHT - 1; ok && y >= 0; y--) {
         const uint8_t *src = yuyv + (uint32_t)y * CAMERA_TEST_WIDTH * 2;
         for (uint32_t x = 0; x < CAMERA_TEST_WIDTH; x += 2) {
-            int y0 = src[0];
-            int u = (int)src[1] - 128;
-            int y1 = src[2];
-            int v = (int)src[3] - 128;
+            /* YUV_BUF stores GC2145 YUYV as big-endian halfwords (UYVY bytes):
+             * [U, Y0, V, Y1]. */
+            int u = (int)src[0] - 128;
+            int y0 = src[1];
+            int v = (int)src[2] - 128;
+            int y1 = src[3];
             src += 4;
             yuv_pair_to_bgr(&s_bmp_row[x * 3], &s_bmp_row[(x + 1) * 3],
                             y0, y1, u, v);
