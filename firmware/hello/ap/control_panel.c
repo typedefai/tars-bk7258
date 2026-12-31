@@ -982,6 +982,118 @@ static void handle_isptest(int fd)
                              s_resp, (size_t)n);
 }
 
+static int build_awbtrack(char *out, size_t out_len)
+{
+    static const struct {
+        const char *label;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+    } manual[] = {
+        {"awbtrack manual R1.50 B1.75", 0x60, 0x40, 0x70},
+        {"awbtrack manual R1.75 B2.50", 0x70, 0x40, 0xA0},
+        {"awbtrack manual R2.50 B3.98", 0xA0, 0x40, 0xFF},
+        {"awbtrack manual R3.98 B3.98", 0xFF, 0x40, 0xFF},
+    };
+    uint8_t save_82 = 0xFA;
+    uint8_t save_ad = 0x80;
+    uint8_t save_ae = 0x80;
+    uint8_t save_af = 0x80;
+    uint8_t save_b3 = 0x40;
+    uint8_t save_b4 = 0x40;
+    uint8_t save_b5 = 0x40;
+    char label[64];
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+
+    (void)camera_test_read_reg(0, 0x82, &save_82);
+    (void)camera_test_read_reg(0, 0xAD, &save_ad);
+    (void)camera_test_read_reg(0, 0xAE, &save_ae);
+    (void)camera_test_read_reg(0, 0xAF, &save_af);
+    (void)camera_test_read_reg(0, 0xB3, &save_b3);
+    (void)camera_test_read_reg(0, 0xB4, &save_b4);
+    (void)camera_test_read_reg(0, 0xB5, &save_b5);
+
+    /* Keep post-AWB user ratios at 1.0 to isolate B3/B4/B5. */
+    (void)camera_test_write_reg(0, 0xAD, 0x80);
+    (void)camera_test_write_reg(0, 0xAE, 0x80);
+    (void)camera_test_write_reg(0, 0xAF, 0x80);
+
+    /* AWB off, reset sensor RGB gains to 1.0 and sweep manual B3/B4/B5. */
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+    (void)camera_test_write_reg(0, 0xB3, 0x40);
+    (void)camera_test_write_reg(0, 0xB4, 0x40);
+    (void)camera_test_write_reg(0, 0xB5, 0x40);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "awbtrack off gains B3=%02X B4=%02X B5=%02X\r\n",
+            isptest_read(0, 0xB3), isptest_read(0, 0xB4), isptest_read(0, 0xB5));
+    capture_stats_line("awbtrack off gains_1.0", out, out_len, &used);
+
+    for (size_t i = 0; i < sizeof(manual) / sizeof(manual[0]); i++) {
+        (void)camera_test_write_reg(0, 0xB3, manual[i].r);
+        (void)camera_test_write_reg(0, 0xB4, manual[i].g);
+        (void)camera_test_write_reg(0, 0xB5, manual[i].b);
+        rtos_delay_milliseconds(350);
+        BK_LOGI(TAG, "awbtrack %s readback B3=%02X B4=%02X B5=%02X\r\n",
+                manual[i].label, isptest_read(0, 0xB3),
+                isptest_read(0, 0xB4), isptest_read(0, 0xB5));
+        capture_stats_line(manual[i].label, out, out_len, &used);
+    }
+
+    /* Reset sensor RGB gains to 1.0 and let internal AWB run again.
+     * Sample B3/B4/B5 + frame stats every 500 ms to see whether AWB adapts. */
+    (void)camera_test_write_reg(0, 0xB3, 0x40);
+    (void)camera_test_write_reg(0, 0xB4, 0x40);
+    (void)camera_test_write_reg(0, 0xB5, 0x40);
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 | 0x02U));
+    for (int i = 0; i < 8; i++) {
+        rtos_delay_milliseconds(500);
+        BK_LOGI(TAG, "awbtrack auto t=%ums B3=%02X B4=%02X B5=%02X\r\n",
+                (unsigned int)((i + 1) * 500),
+                isptest_read(0, 0xB3), isptest_read(0, 0xB4), isptest_read(0, 0xB5));
+        snprintf(label, sizeof(label), "awbtrack auto t=%ums", (unsigned int)((i + 1) * 500));
+        capture_stats_line(label, out, out_len, &used);
+    }
+
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+    (void)camera_test_write_reg(0, 0xB3, save_b3);
+    (void)camera_test_write_reg(0, 0xB4, save_b4);
+    (void)camera_test_write_reg(0, 0xB5, save_b5);
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "awbtrack done, sensor AWB/gains restored\r\n");
+    out_printf(out, out_len, &used, "awbtrack done; see serial log\n");
+    return (int)used;
+}
+
+static void handle_awbtrack(int fd)
+{
+    int n = build_awbtrack(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "awbtrack failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -1017,6 +1129,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
                    "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
                    "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
+                   "  awbtrack             sweep B3/B4/B5 gains + sample internal AWB adaptation\n"
                    "  isptest              toggle CC/LSC/AWB, test AWB window + 3 test-pattern tap points\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
@@ -1096,6 +1209,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "wbtest") == 0) {
         int n = build_wbtest(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "awbtrack") == 0) {
+        int n = build_awbtrack(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -1284,6 +1402,8 @@ static void handle_client(int fd)
         handle_wbtest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/isptest") == 0) {
         handle_isptest(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/awbtrack") == 0) {
+        handle_awbtrack(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&

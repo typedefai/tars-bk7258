@@ -91,7 +91,7 @@ OLED 状态行 : 192.168.10.1 20fps
 - 查看摄像头状态（fps、帧数）、SD 卡挂载/容量、AP SSID/IP 与运行时间
 - 查看 SD 卡根目录文件列表
 - 抓拍 640x480 BMP 保存到 TF 卡，或通过命令台发送命令
-- 摄像头 YUV 字节序默认 VYUY + 页面 `YUV auto/...` 手动切换；`YUV stats` 打印字节槽位统计到串口（`TARS_NET` 标签 `yuvstats:`）；`Diag dump` 按钮（或命令 `diag`）一次抓帧并把 YUV 统计 + GC2145 P0/P1/P2 关键寄存器全部打到串口（`TARS_NET` 标签 `diag P0/P1/P2:`）；`HW test` 按钮（或命令 `hwtest`）会临时切换 GC2145 内部白/红/绿/品红测试图并打印各槽位 YUV 统计后恢复正常输出（`TARS_NET` 标签 `hwtest:`，注意它走的是 datasheet `P0:0x8C[0]` 的 after EEINTP 注入点，只验证数字输出链路）；`WB test` 按钮（或命令 `wbtest`）会对比 AWB 自动与手动 R/G/B 比例（1.0/1.5/2.0）下的 YUV 统计并恢复寄存器（`TARS_NET` 标签 `wbtest:`）；`ISP test` 按钮（或命令 `isptest`）按 GC2145 datasheet 依次验证：关闭 CC（`P0:0x80[5]`）、关闭 LSC（`P0:0x80[0]`）、关闭 AWB（`P0:0x82[1]`）、AWB 关闭时写 B3/B4/B5 增益、把 AWB 测量窗口改到当前 640x480 crop 区域，并在 after EEINTP / LSC / input 三个测试图注入点各输出白/红/绿/品红图案，全部结果和关键寄存器打印到串口（`TARS_NET` 标签 `isptest:`），用于判断偏色来自 ISP/CC/AWB、LSC 标定还是模拟/光学链路后自动恢复寄存器；已移除之前的软件灰度世界 AWB 方案；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
+- 摄像头 YUV 字节序默认 VYUY + 页面 `YUV auto/...` 手动切换；`YUV stats` 打印字节槽位统计到串口（`TARS_NET` 标签 `yuvstats:`）；`Diag dump` 按钮（或命令 `diag`）一次抓帧并把 YUV 统计 + GC2145 P0/P1/P2 关键寄存器全部打到串口（`TARS_NET` 标签 `diag P0/P1/P2:`）；`HW test` 按钮（或命令 `hwtest`）会临时切换 GC2145 内部白/红/绿/品红测试图并打印各槽位 YUV 统计后恢复正常输出（`TARS_NET` 标签 `hwtest:`，注意它走的是 datasheet `P0:0x8C[0]` 的 after EEINTP 注入点，只验证数字输出链路）；`WB test` 按钮（或命令 `wbtest`）会对比 AWB 自动与手动 R/G/B 比例（1.0/1.5/2.0）下的 YUV 统计并恢复寄存器（`TARS_NET` 标签 `wbtest:`）；`ISP test` 按钮（或命令 `isptest`）按 GC2145 datasheet 依次验证：关闭 CC（`P0:0x80[5]`）、关闭 LSC（`P0:0x80[0]`）、关闭 AWB（`P0:0x82[1]`）、AWB 关闭时写 B3/B4/B5 增益、把 AWB 测量窗口改到当前 640x480 crop 区域，并在 after EEINTP / LSC / input 三个测试图注入点各输出白/红/绿/品红图案，全部结果和关键寄存器打印到串口（`TARS_NET` 标签 `isptest:`），用于判断偏色来自 ISP/CC/AWB、LSC 标定还是模拟/光学链路后自动恢复寄存器；`AWB track` 按钮（或命令 `awbtrack`）会关闭 AWB 把 B3/B4/B5 复位到 1.0 后手动扫 1.0~3.98 增益，再重开 AWB 每 500ms 采样 B3/B4/B5 与画面统计（`TARS_NET` 标签 `awbtrack:`），验证内部 AWB 是否闭环更新以及增益范围是否足够；已移除之前的软件灰度世界 AWB 方案；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
 
 命令台 / 命令行支持：
 
@@ -105,6 +105,7 @@ diag                 抓帧并打印 YUV 统计 + GC2145 关键寄存器到串�
 hwtest               输出 after-EEINTP 白/红/绿/品红测试图并打印 YUV 统计
 wbtest               对比 AWB 自动与手动 R/G/B 比例（1.0/1.5/2.0）
 isptest              CC/LSC/AWB 开关、AWB 窗口、三级测试图注入点诊断
+awbtrack             关闭 AWB 扫 B3/B4/B5 增益，再重开 AWB 连续采样其增益变化
 camreg <p> <r> [v]   读/写 GC2145 寄存器（page/reg/value）
 reboot               重启开发板
 ```
@@ -138,7 +139,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-f7407ed9db619a7d0de908a9b77101133673180ac982337172a3a3d6dd5c48fd
+465b073b0574ca310adc8b0f5c9bf333c162947d5c61a011dcfb9c28480142b0
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出
