@@ -47,6 +47,10 @@ void yuv_layout_analyze(const uint8_t *frame, uint32_t width, uint32_t height,
 /* Luma of pixel x (0-based) from a packed YUV422 row. */
 uint8_t yuv_layout_luma_at(const uint8_t *row, uint32_t x, yuv_layout_t layout);
 
+/* Luma and shared chroma of pixel x (0-based) from a packed YUV422 row. */
+void yuv_layout_sample_at(const uint8_t *row, uint32_t x, yuv_layout_t layout,
+                          uint8_t *y, uint8_t *u, uint8_t *v);
+
 /* Convert one 4-byte YUV422 macroblock (2 horizontal pixels) to BGR888. */
 void yuv_pair_to_bgr_layout(uint8_t *dst0, uint8_t *dst1, const uint8_t *group,
                             yuv_layout_t layout);

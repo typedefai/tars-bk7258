@@ -40,6 +40,17 @@ static volatile bool s_started;
 static volatile bool s_reboot_pending;
 static uint32_t s_capture_seq;
 
+/* Software grey-world AWB: sensor internal AWB leaves a green cast on this
+ * module, so drive GC2145 manual R/G/B ratio registers (P0 0xAD/0xAE/0xAF)
+ * from measured frame-average U/V instead. */
+static bool s_sw_awb_enabled;
+static volatile bool s_sw_awb_hold;
+static uint8_t s_sw_r = 0x80;
+static uint8_t s_sw_g = 0x80;
+static uint8_t s_sw_b = 0x80;
+static uint8_t s_sensor_awb_82 = 0xFA;
+static uint32_t s_sw_awb_logs;
+
 static char s_req[CP_REQ_BUF_SIZE];
 static char s_resp[CP_RESP_BUF_SIZE];
 static char s_files[CP_FILES_BUF_SIZE];
@@ -565,9 +576,123 @@ static int build_diag(char *out, size_t out_len)
     return (int)used;
 }
 
+static void sw_awb_log(const char *reason)
+{
+    uint32_t y = 0;
+    uint32_t u = 0;
+    uint32_t v = 0;
+
+    (void)camera_test_get_avg_yuv(&y, &u, &v);
+    BK_LOGI(TAG, "swawb %s: enabled=%u hold=%u r=0x%02X g=0x%02X b=0x%02X avg_y=%u avg_u=%u avg_v=%u\r\n",
+            reason, s_sw_awb_enabled ? 1U : 0U, s_sw_awb_hold ? 1U : 0U,
+            s_sw_r, s_sw_g, s_sw_b,
+            (unsigned int)y, (unsigned int)u, (unsigned int)v);
+}
+
+static void sw_awb_apply_ratios(void)
+{
+    (void)camera_test_write_reg(0, 0xAD, s_sw_r);
+    (void)camera_test_write_reg(0, 0xAE, s_sw_g);
+    (void)camera_test_write_reg(0, 0xAF, s_sw_b);
+}
+
+static void sw_awb_set_enabled(bool on)
+{
+    uint8_t cur = 0;
+
+    if (!camera_test_is_ready()) {
+        return;
+    }
+    if (on) {
+        if (camera_test_read_reg(0, 0x82, &cur) == BK_OK && (cur & 0x02U) != 0) {
+            s_sensor_awb_82 = cur;
+        }
+        (void)camera_test_write_reg(0, 0x82, (uint8_t)(s_sensor_awb_82 & ~0x02U));
+        sw_awb_apply_ratios();
+        s_sw_awb_enabled = true;
+    } else {
+        (void)camera_test_write_reg(0, 0x82, s_sensor_awb_82);
+        s_sw_awb_enabled = false;
+    }
+    sw_awb_log(on ? "on" : "off");
+}
+
+void control_panel_awb_tick(void)
+{
+    uint32_t y = 0;
+    uint32_t u = 0;
+    uint32_t v = 0;
+    int err_v;
+    int err_u;
+    int dr = 0;
+    int db = 0;
+    int nr;
+    int nb;
+
+    if (!s_sw_awb_enabled || s_sw_awb_hold || !camera_test_is_ready()) {
+        return;
+    }
+    if (!camera_test_get_avg_yuv(&y, &u, &v)) {
+        return;
+    }
+    if (y < 16U) {
+        return;
+    }
+    err_v = 128 - (int)v;
+    err_u = 128 - (int)u;
+    if (err_v > 2) {
+        dr = err_v / 2;
+    } else if (err_v < -2) {
+        dr = err_v / 2;
+    }
+    if (err_u > 2) {
+        db = err_u / 2;
+    } else if (err_u < -2) {
+        db = err_u / 2;
+    }
+    if (dr > 24) {
+        dr = 24;
+    } else if (dr < -24) {
+        dr = -24;
+    }
+    if (db > 24) {
+        db = 24;
+    } else if (db < -24) {
+        db = -24;
+    }
+    if (dr == 0 && db == 0) {
+        return;
+    }
+    nr = (int)s_sw_r + dr;
+    if (nr < 0x40) {
+        nr = 0x40;
+    } else if (nr > 0xFF) {
+        nr = 0xFF;
+    }
+    nb = (int)s_sw_b + db;
+    if (nb < 0x40) {
+        nb = 0x40;
+    } else if (nb > 0xFF) {
+        nb = 0xFF;
+    }
+    if (nr != (int)s_sw_r) {
+        s_sw_r = (uint8_t)nr;
+        (void)camera_test_write_reg(0, 0xAD, s_sw_r);
+    }
+    if (nb != (int)s_sw_b) {
+        s_sw_b = (uint8_t)nb;
+        (void)camera_test_write_reg(0, 0xAF, s_sw_b);
+    }
+    if (s_sw_awb_logs < 40U) {
+        s_sw_awb_logs++;
+        sw_awb_log("adj");
+    }
+}
+
 static void handle_diag(int fd)
 {
     int n = build_diag(s_resp, sizeof(s_resp));
+    sw_awb_log("diag");
     if (n < 0) {
         http_send_text(fd, 500, "Internal Server Error", "diag failed\n");
         return;
@@ -655,6 +780,7 @@ static int build_hwtest(char *out, size_t out_len)
         return n;
     }
     out[0] = '\0';
+    s_sw_awb_hold = true;
     (void)camera_test_read_reg(0, 0x8C, &save_8c);
     (void)camera_test_read_reg(0, 0x8D, &save_8d);
     /* Enable GC2145 test image (after EEINTP, UXGA mode). */
@@ -667,6 +793,7 @@ static int build_hwtest(char *out, size_t out_len)
     (void)camera_test_write_reg(0, 0x8C, save_8c);
     (void)camera_test_write_reg(0, 0x8D, save_8d);
     (void)camera_test_write_reg(0, 0xFE, 0x00);
+    s_sw_awb_hold = false;
     rtos_delay_milliseconds(300);
     BK_LOGI(TAG, "hwtest done, sensor test pattern disabled\r\n");
     out_printf(out, out_len, &used, "hwtest done; sensor restored\n");
@@ -717,13 +844,14 @@ static int build_wbtest(char *out, size_t out_len)
         return n;
     }
     out[0] = '\0';
+    s_sw_awb_hold = true;
     (void)camera_test_read_reg(0, 0x82, &save_82);
     (void)camera_test_read_reg(0, 0xAD, &save_ad);
     (void)camera_test_read_reg(0, 0xAE, &save_ae);
     (void)camera_test_read_reg(0, 0xAF, &save_af);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (cases[i].awb_on) {
-            (void)camera_test_write_reg(0, 0x82, save_82);
+            (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 | 0x02U));
         } else {
             (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
             (void)camera_test_write_reg(0, 0xAD, cases[i].r_ratio);
@@ -738,6 +866,7 @@ static int build_wbtest(char *out, size_t out_len)
     (void)camera_test_write_reg(0, 0xAE, save_ae);
     (void)camera_test_write_reg(0, 0xAF, save_af);
     (void)camera_test_write_reg(0, 0xFE, 0x00);
+    s_sw_awb_hold = false;
     rtos_delay_milliseconds(300);
     BK_LOGI(TAG, "wbtest done, sensor AWB/ratios restored\r\n");
     out_printf(out, out_len, &used, "wbtest done; sensor restored\n");
@@ -794,6 +923,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
                    "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
                    "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
+                   "  awb [on|off]         show/toggle software AWB (manual ratio control loop)\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -874,6 +1004,26 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         int n = build_wbtest(out, out_len);
         if (n > 0) {
             used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "awb") == 0 || strcmp(cmd, "swawb") == 0) {
+        if (arg[0] == '\0') {
+            uint32_t y = 0;
+            uint32_t u = 0;
+            uint32_t v = 0;
+            (void)camera_test_get_avg_yuv(&y, &u, &v);
+            out_printf(out, out_len, &used,
+                       "swawb enabled=%u hold=%u r=0x%02X g=0x%02X b=0x%02X avg_y=%u avg_u=%u avg_v=%u\n"
+                       "usage: awb [on|off]\n",
+                       s_sw_awb_enabled ? 1U : 0U, s_sw_awb_hold ? 1U : 0U,
+                       s_sw_r, s_sw_g, s_sw_b,
+                       (unsigned int)y, (unsigned int)u, (unsigned int)v);
+            sw_awb_log("cmd");
+        } else if (strcmp(arg, "on") == 0) {
+            sw_awb_set_enabled(true);
+        } else if (strcmp(arg, "off") == 0) {
+            sw_awb_set_enabled(false);
+        } else {
+            out_printf(out, out_len, &used, "usage: awb [on|off]\n");
         }
     } else if (strcmp(cmd, "camreg") == 0 || strcmp(cmd, "reg") == 0) {
         unsigned int page = 0;
@@ -1215,6 +1365,10 @@ bk_err_t control_panel_start(void)
         s_started = false;
         return ret;
     }
+    s_sw_r = 0x80;
+    s_sw_g = 0x80;
+    s_sw_b = 0x80;
+    sw_awb_set_enabled(true);
     return BK_OK;
 }
 

@@ -21,6 +21,7 @@ bool camera_test_capture_frame(uint32_t timeout_ms);
 const uint8_t *camera_test_get_capture_yuyv(void);
 bk_err_t camera_test_read_reg(uint8_t page, uint8_t reg, uint8_t *val);
 bk_err_t camera_test_write_reg(uint8_t page, uint8_t reg, uint8_t val);
+bool camera_test_get_avg_yuv(uint32_t *y, uint32_t *u, uint32_t *v);
 
 #ifdef __cplusplus
 }

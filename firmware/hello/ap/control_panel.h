@@ -15,6 +15,9 @@ const char *control_panel_get_ssid(void);
 const char *control_panel_get_ip(void);
 bool control_panel_is_started(void);
 
+/* Software grey-world AWB using GC2145 manual R/G/B ratio registers. */
+void control_panel_awb_tick(void);
+
 #ifdef __cplusplus
 }
 #endif
