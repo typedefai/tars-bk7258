@@ -91,7 +91,7 @@ OLED 状态行 : 192.168.10.1 20fps
 - 查看摄像头状态（fps、帧数）、SD 卡挂载/容量、AP SSID/IP 与运行时间
 - 查看 SD 卡根目录文件列表
 - 抓拍 640x480 BMP 保存到 TF 卡，或通过命令台发送命令
-- 摄像头 YUV 字节序默认 VYUY + 页面 `YUV auto/...` 手动切换；`YUV stats` 打印字节槽位统计到串口（`TARS_NET` 标签 `yuvstats:`）；`Diag dump` 按钮（或命令 `diag`）一次抓帧并把 YUV 统计 + GC2145 P0/P1/P2 关键寄存器全部打到串口（`TARS_NET` 标签 `diag P0/P1/P2:`）；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
+- 摄像头 YUV 字节序默认 VYUY + 页面 `YUV auto/...` 手动切换；`YUV stats` 打印字节槽位统计到串口（`TARS_NET` 标签 `yuvstats:`）；`Diag dump` 按钮（或命令 `diag`）一次抓帧并把 YUV 统计 + GC2145 P0/P1/P2 关键寄存器全部打到串口（`TARS_NET` 标签 `diag P0/P1/P2:`）；`HW test` 按钮（或命令 `hwtest`）会临时切换 GC2145 内部白/红/绿/品红测试图并打印各槽位 YUV 统计后恢复正常输出（`TARS_NET` 标签 `hwtest:`），用于区分传感器 ISP 与镜头/光线/AWB 问题；命令台所有命令输出同步打印到串口（`TARS_NET` 标签 `cmd out:`）
 
 命令台 / 命令行支持：
 
@@ -134,7 +134,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-854ed3a00b8ca1b94093f4281e74126d6a75889037f9b174dc767c23deafcc8a
+0f7417f29482064dc51852d0e35dcdb794fe94ac56c88a865bf245210c250921
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出

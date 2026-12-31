@@ -580,6 +580,116 @@ static void handle_diag(int fd)
                              s_resp, (size_t)n);
 }
 
+static void hwtest_pattern(const char *name, uint8_t pattern, char *out, size_t out_len,
+                           size_t *used)
+{
+    const uint8_t *yuyv;
+    yuv_stats_t st;
+    int n;
+
+    (void)camera_test_write_reg(0, 0x8D, pattern);
+    rtos_delay_milliseconds(400);
+    if (!camera_test_capture_frame(1500)) {
+        BK_LOGE(TAG, "hwtest %s: capture timeout\r\n", name);
+        out_printf(out, out_len, used, "hwtest %s: ERR capture timeout\n", name);
+        return;
+    }
+    yuyv = camera_test_get_capture_yuyv();
+    if (yuyv == NULL) {
+        out_printf(out, out_len, used, "hwtest %s: ERR no frame\n", name);
+        return;
+    }
+    memset(&st, 0, sizeof(st));
+    yuv_layout_analyze(yuyv, CAMERA_TEST_WIDTH, CAMERA_TEST_HEIGHT, &st, false);
+    if (*used + 1 >= out_len) {
+        return;
+    }
+    n = snprintf(out + *used, out_len - *used,
+                 "hwtest %s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\n",
+                 name,
+                 (unsigned int)st.mean[0], (unsigned int)st.mean[1],
+                 (unsigned int)st.mean[2], (unsigned int)st.mean[3],
+                 (unsigned int)st.min[0], (unsigned int)st.min[1],
+                 (unsigned int)st.min[2], (unsigned int)st.min[3],
+                 (unsigned int)st.max[0], (unsigned int)st.max[1],
+                 (unsigned int)st.max[2], (unsigned int)st.max[3],
+                 (unsigned int)st.diff[0], (unsigned int)st.diff[1],
+                 (unsigned int)st.diff[2], (unsigned int)st.diff[3]);
+    if (n > 0) {
+        if ((size_t)n >= out_len - *used) {
+            n = (int)(out_len - *used) - 1;
+        }
+        *used += (size_t)n;
+    }
+    BK_LOGI(TAG, "hwtest %s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\r\n",
+            name,
+            (unsigned int)st.mean[0], (unsigned int)st.mean[1],
+            (unsigned int)st.mean[2], (unsigned int)st.mean[3],
+            (unsigned int)st.min[0], (unsigned int)st.min[1],
+            (unsigned int)st.min[2], (unsigned int)st.min[3],
+            (unsigned int)st.max[0], (unsigned int)st.max[1],
+            (unsigned int)st.max[2], (unsigned int)st.max[3],
+            (unsigned int)st.diff[0], (unsigned int)st.diff[1],
+            (unsigned int)st.diff[2], (unsigned int)st.diff[3]);
+}
+
+static int build_hwtest(char *out, size_t out_len)
+{
+    static const struct {
+        const char *name;
+        uint8_t pattern;
+    } patterns[] = {
+        {"white", 0x48},
+        {"red", 0x58},
+        {"green", 0x68},
+        {"magenta", 0xA8},
+    };
+    uint8_t save_8c = 0;
+    uint8_t save_8d = 0;
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+    (void)camera_test_read_reg(0, 0x8C, &save_8c);
+    (void)camera_test_read_reg(0, 0x8D, &save_8d);
+    /* Enable GC2145 test image (after EEINTP, UXGA mode). */
+    (void)camera_test_write_reg(0, 0x8C, 0x09);
+    rtos_delay_milliseconds(400);
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        hwtest_pattern(patterns[i].name, patterns[i].pattern, out, out_len, &used);
+    }
+    /* Restore normal sensor operation. */
+    (void)camera_test_write_reg(0, 0x8C, save_8c);
+    (void)camera_test_write_reg(0, 0x8D, save_8d);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "hwtest done, sensor test pattern disabled\r\n");
+    out_printf(out, out_len, &used, "hwtest done; sensor restored\n");
+    return (int)used;
+}
+
+static void handle_hwtest(int fd)
+{
+    int n = build_hwtest(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "hwtest failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -613,6 +723,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  layout [name]        show/set YUV layout (auto/yuyv/yvyu/uyvy/vyuy/yyuv/uvyy)\n"
                    "  yuvstats             capture frame and print YUV byte statistics (also serial log)\n"
                    "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
+                   "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -681,6 +792,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "diag") == 0 || strcmp(cmd, "camdump") == 0) {
         int n = build_diag(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "hwtest") == 0) {
+        int n = build_hwtest(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -858,6 +974,8 @@ static void handle_client(int fd)
         handle_yuvstats(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/diag") == 0) {
         handle_diag(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/hwtest") == 0) {
+        handle_hwtest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
