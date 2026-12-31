@@ -580,49 +580,25 @@ static void handle_diag(int fd)
                              s_resp, (size_t)n);
 }
 
-static void hwtest_pattern(const char *name, uint8_t pattern, char *out, size_t out_len,
-                           size_t *used)
+static void capture_stats_line(const char *label, char *out, size_t out_len, size_t *used)
 {
     const uint8_t *yuyv;
     yuv_stats_t st;
-    int n;
 
-    (void)camera_test_write_reg(0, 0x8D, pattern);
-    rtos_delay_milliseconds(400);
     if (!camera_test_capture_frame(1500)) {
-        BK_LOGE(TAG, "hwtest %s: capture timeout\r\n", name);
-        out_printf(out, out_len, used, "hwtest %s: ERR capture timeout\n", name);
+        BK_LOGE(TAG, "%s: capture timeout\r\n", label);
+        out_printf(out, out_len, used, "%s: ERR capture timeout\n", label);
         return;
     }
     yuyv = camera_test_get_capture_yuyv();
     if (yuyv == NULL) {
-        out_printf(out, out_len, used, "hwtest %s: ERR no frame\n", name);
+        out_printf(out, out_len, used, "%s: ERR no frame\n", label);
         return;
     }
     memset(&st, 0, sizeof(st));
     yuv_layout_analyze(yuyv, CAMERA_TEST_WIDTH, CAMERA_TEST_HEIGHT, &st, false);
-    if (*used + 1 >= out_len) {
-        return;
-    }
-    n = snprintf(out + *used, out_len - *used,
-                 "hwtest %s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\n",
-                 name,
-                 (unsigned int)st.mean[0], (unsigned int)st.mean[1],
-                 (unsigned int)st.mean[2], (unsigned int)st.mean[3],
-                 (unsigned int)st.min[0], (unsigned int)st.min[1],
-                 (unsigned int)st.min[2], (unsigned int)st.min[3],
-                 (unsigned int)st.max[0], (unsigned int)st.max[1],
-                 (unsigned int)st.max[2], (unsigned int)st.max[3],
-                 (unsigned int)st.diff[0], (unsigned int)st.diff[1],
-                 (unsigned int)st.diff[2], (unsigned int)st.diff[3]);
-    if (n > 0) {
-        if ((size_t)n >= out_len - *used) {
-            n = (int)(out_len - *used) - 1;
-        }
-        *used += (size_t)n;
-    }
-    BK_LOGI(TAG, "hwtest %s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\r\n",
-            name,
+    BK_LOGI(TAG, "%s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\r\n",
+            label,
             (unsigned int)st.mean[0], (unsigned int)st.mean[1],
             (unsigned int)st.mean[2], (unsigned int)st.mean[3],
             (unsigned int)st.min[0], (unsigned int)st.min[1],
@@ -631,6 +607,28 @@ static void hwtest_pattern(const char *name, uint8_t pattern, char *out, size_t 
             (unsigned int)st.max[2], (unsigned int)st.max[3],
             (unsigned int)st.diff[0], (unsigned int)st.diff[1],
             (unsigned int)st.diff[2], (unsigned int)st.diff[3]);
+    out_printf(out, out_len, used,
+               "%s: mean=[%u,%u,%u,%u] min=[%u,%u,%u,%u] max=[%u,%u,%u,%u] diff=[%u,%u,%u,%u]\n",
+               label,
+               (unsigned int)st.mean[0], (unsigned int)st.mean[1],
+               (unsigned int)st.mean[2], (unsigned int)st.mean[3],
+               (unsigned int)st.min[0], (unsigned int)st.min[1],
+               (unsigned int)st.min[2], (unsigned int)st.min[3],
+               (unsigned int)st.max[0], (unsigned int)st.max[1],
+               (unsigned int)st.max[2], (unsigned int)st.max[3],
+               (unsigned int)st.diff[0], (unsigned int)st.diff[1],
+               (unsigned int)st.diff[2], (unsigned int)st.diff[3]);
+}
+
+static void hwtest_pattern(const char *name, uint8_t pattern, char *out, size_t out_len,
+                           size_t *used)
+{
+    char label[32];
+
+    (void)camera_test_write_reg(0, 0x8D, pattern);
+    rtos_delay_milliseconds(400);
+    snprintf(label, sizeof(label), "hwtest %s", name);
+    capture_stats_line(label, out, out_len, used);
 }
 
 static int build_hwtest(char *out, size_t out_len)
@@ -690,6 +688,77 @@ static void handle_hwtest(int fd)
                              s_resp, (size_t)n);
 }
 
+static int build_wbtest(char *out, size_t out_len)
+{
+    static const struct {
+        const char *label;
+        uint8_t r_ratio;
+        uint8_t g_ratio;
+        uint8_t b_ratio;
+        bool awb_on;
+    } cases[] = {
+        {"wbtest awb_auto", 0, 0, 0, true},
+        {"wbtest manual_1.0_1.0_1.0", 0x80, 0x80, 0x80, false},
+        {"wbtest manual_1.5_1.0_1.5", 0xC0, 0x80, 0xC0, false},
+        {"wbtest manual_2.0_1.0_2.0", 0xFF, 0x80, 0xFF, false},
+    };
+    uint8_t save_82 = 0xFA;
+    uint8_t save_ad = 0x80;
+    uint8_t save_ae = 0x80;
+    uint8_t save_af = 0x80;
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+    (void)camera_test_read_reg(0, 0x82, &save_82);
+    (void)camera_test_read_reg(0, 0xAD, &save_ad);
+    (void)camera_test_read_reg(0, 0xAE, &save_ae);
+    (void)camera_test_read_reg(0, 0xAF, &save_af);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (cases[i].awb_on) {
+            (void)camera_test_write_reg(0, 0x82, save_82);
+        } else {
+            (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+            (void)camera_test_write_reg(0, 0xAD, cases[i].r_ratio);
+            (void)camera_test_write_reg(0, 0xAE, cases[i].g_ratio);
+            (void)camera_test_write_reg(0, 0xAF, cases[i].b_ratio);
+        }
+        rtos_delay_milliseconds(350);
+        capture_stats_line(cases[i].label, out, out_len, &used);
+    }
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "wbtest done, sensor AWB/ratios restored\r\n");
+    out_printf(out, out_len, &used, "wbtest done; sensor restored\n");
+    return (int)used;
+}
+
+static void handle_wbtest(int fd)
+{
+    int n = build_wbtest(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "wbtest failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -724,6 +793,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  yuvstats             capture frame and print YUV byte statistics (also serial log)\n"
                    "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
                    "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
+                   "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -797,6 +867,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "hwtest") == 0) {
         int n = build_hwtest(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "wbtest") == 0) {
+        int n = build_wbtest(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -976,6 +1051,8 @@ static void handle_client(int fd)
         handle_diag(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/hwtest") == 0) {
         handle_hwtest(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/wbtest") == 0) {
+        handle_wbtest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
