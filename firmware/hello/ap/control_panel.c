@@ -1094,6 +1094,155 @@ static void handle_awbtrack(int fd)
                              s_resp, (size_t)n);
 }
 
+typedef struct {
+    uint8_t reg;
+    uint8_t val;
+} awbcfg_reg_t;
+
+static void awbcfg_write_p1(const awbcfg_reg_t *regs, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        (void)camera_test_write_reg(1, regs[i].reg, regs[i].val);
+    }
+}
+
+static int build_awbcfg(char *out, size_t out_len)
+{
+    static const uint8_t save_regs[] = {
+        0x50, 0x52, 0x61, 0x62, 0x63, 0x64, 0x65,
+        0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+        0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x7F,
+        0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E,
+    };
+    static const awbcfg_reg_t v_gray63[] = {
+        {0x63, 0x00},
+    };
+    static const awbcfg_reg_t v_pre50[] = {
+        {0x50, 0x00},
+    };
+    static const awbcfg_reg_t v_clear64[] = {
+        {0x64, 0x00},
+    };
+    static const awbcfg_reg_t v_indoor73[] = {
+        {0x73, 0x00}, {0x70, 0x10}, {0x71, 0xE8}, {0x72, 0xC0}, {0x7F, 0x08},
+    };
+    static const awbcfg_reg_t v_everyn0[] = {
+        {0x74, 0x00}, {0x75, 0x00},
+    };
+    static const awbcfg_reg_t v_esp_ctrl[] = {
+        {0x52, 0x57}, {0x61, 0xD3}, {0x62, 0xB5}, {0x63, 0x00}, {0x64, 0x00},
+        {0x65, 0x04}, {0x67, 0xB2}, {0x68, 0xAC}, {0x69, 0x00},
+        {0x6A, 0xB2}, {0x6B, 0xAC}, {0x6C, 0xB2}, {0x6D, 0xAC},
+        {0x6E, 0x40}, {0x6F, 0x18}, {0x70, 0x10}, {0x71, 0xE8},
+        {0x72, 0xC0}, {0x73, 0x00}, {0x74, 0x01}, {0x75, 0x01},
+        {0x7F, 0x08}, {0x79, 0x50}, {0x7A, 0x58}, {0x7B, 0x46},
+    };
+    static const struct {
+        const char *name;
+        const awbcfg_reg_t *regs;
+        size_t n;
+    } variants[] = {
+        {"awbcfg baseline", NULL, 0},
+        {"awbcfg gray63_off", v_gray63, sizeof(v_gray63) / sizeof(v_gray63[0])},
+        {"awbcfg pre50_off", v_pre50, sizeof(v_pre50) / sizeof(v_pre50[0])},
+        {"awbcfg clear64", v_clear64, sizeof(v_clear64) / sizeof(v_clear64[0])},
+        {"awbcfg indoor73_auto", v_indoor73, sizeof(v_indoor73) / sizeof(v_indoor73[0])},
+        {"awbcfg everyn0", v_everyn0, sizeof(v_everyn0) / sizeof(v_everyn0[0])},
+        {"awbcfg esp_ctrl", v_esp_ctrl, sizeof(v_esp_ctrl) / sizeof(v_esp_ctrl[0])},
+    };
+    uint8_t saved[sizeof(save_regs)];
+    uint8_t save_82 = 0xFA;
+    uint8_t save_ad = 0x80;
+    uint8_t save_ae = 0x80;
+    uint8_t save_af = 0x80;
+    uint8_t save_b3 = 0x40;
+    uint8_t save_b4 = 0x40;
+    uint8_t save_b5 = 0x40;
+    char label[64];
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+
+    (void)camera_test_read_reg(0, 0x82, &save_82);
+    (void)camera_test_read_reg(0, 0xAD, &save_ad);
+    (void)camera_test_read_reg(0, 0xAE, &save_ae);
+    (void)camera_test_read_reg(0, 0xAF, &save_af);
+    (void)camera_test_read_reg(0, 0xB3, &save_b3);
+    (void)camera_test_read_reg(0, 0xB4, &save_b4);
+    (void)camera_test_read_reg(0, 0xB5, &save_b5);
+    for (size_t i = 0; i < sizeof(save_regs); i++) {
+        saved[i] = isptest_read(1, save_regs[i]);
+    }
+
+    for (size_t v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+        /* Restore baseline AWB parameter block. */
+        for (size_t i = 0; i < sizeof(save_regs); i++) {
+            (void)camera_test_write_reg(1, save_regs[i], saved[i]);
+        }
+        if (variants[v].regs != NULL) {
+            awbcfg_write_p1(variants[v].regs, variants[v].n);
+        }
+        (void)camera_test_write_reg(0, 0xAD, 0x80);
+        (void)camera_test_write_reg(0, 0xAE, 0x80);
+        (void)camera_test_write_reg(0, 0xAF, 0x80);
+        /* AWB off, reset gains to 1.0, then enable AWB again. */
+        (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+        (void)camera_test_write_reg(0, 0xB3, 0x40);
+        (void)camera_test_write_reg(0, 0xB4, 0x40);
+        (void)camera_test_write_reg(0, 0xB5, 0x40);
+        rtos_delay_milliseconds(100);
+        (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 | 0x02U));
+        for (int t = 1; t <= 3; t++) {
+            rtos_delay_milliseconds(500);
+            BK_LOGI(TAG, "%s t=%dms B3=%02X B4=%02X B5=%02X\r\n",
+                    variants[v].name, t * 500,
+                    isptest_read(0, 0xB3), isptest_read(0, 0xB4), isptest_read(0, 0xB5));
+        }
+        snprintf(label, sizeof(label), "%s stats", variants[v].name);
+        capture_stats_line(label, out, out_len, &used);
+    }
+
+    for (size_t i = 0; i < sizeof(save_regs); i++) {
+        (void)camera_test_write_reg(1, save_regs[i], saved[i]);
+    }
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+    (void)camera_test_write_reg(0, 0xB3, save_b3);
+    (void)camera_test_write_reg(0, 0xB4, save_b4);
+    (void)camera_test_write_reg(0, 0xB5, save_b5);
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "awbcfg done, sensor AWB config restored\r\n");
+    out_printf(out, out_len, &used, "awbcfg done; see serial log\n");
+    return (int)used;
+}
+
+static void handle_awbcfg(int fd)
+{
+    int n = build_awbcfg(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "awbcfg failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -1130,6 +1279,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
                    "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
                    "  awbtrack             sweep B3/B4/B5 gains + sample internal AWB adaptation\n"
+                   "  awbcfg               test candidate AWB parameter variants\n"
                    "  isptest              toggle CC/LSC/AWB, test AWB window + 3 test-pattern tap points\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
@@ -1214,6 +1364,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "awbtrack") == 0) {
         int n = build_awbtrack(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "awbcfg") == 0) {
+        int n = build_awbcfg(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -1404,6 +1559,8 @@ static void handle_client(int fd)
         handle_isptest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/awbtrack") == 0) {
         handle_awbtrack(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/awbcfg") == 0) {
+        handle_awbcfg(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&

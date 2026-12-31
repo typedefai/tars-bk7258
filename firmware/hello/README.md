@@ -106,6 +106,7 @@ hwtest               输出 after-EEINTP 白/红/绿/品红测试图并打印 YU
 wbtest               对比 AWB 自动与手动 R/G/B 比例（1.0/1.5/2.0）
 isptest              CC/LSC/AWB 开关、AWB 窗口、三级测试图注入点诊断
 awbtrack             关闭 AWB 扫 B3/B4/B5 增益，再重开 AWB 连续采样其增益变化
+awbcfg               依次测试多组 AWB 参数候选并观察 B3/B4/B5 是否闭环变化
 camreg <p> <r> [v]   读/写 GC2145 寄存器（page/reg/value）
 reboot               重启开发板
 ```
@@ -139,7 +140,7 @@ firmware/hello/all-app.bin
 SHA256：
 
 ```text
-465b073b0574ca310adc8b0f5c9bf333c162947d5c61a011dcfb9c28480142b0
+4a4f30875d5c70c329e3734fc9850001df7cf067b1e10105c5a0cc792b381bd4
 ```
 
 在线烧录工具中选择该 BIN，起始地址 `0x0`，点击烧录。烧录完成后串口会输出
