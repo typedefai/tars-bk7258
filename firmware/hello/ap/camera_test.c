@@ -40,7 +40,7 @@
 
 #define CAM_WIDTH       CAMERA_TEST_WIDTH
 #define CAM_HEIGHT      CAMERA_TEST_HEIGHT
-#define CAM_FPS         20
+#define CAM_FPS         FPS20   /* frame_fps_t is a bitmask; FPS20 == 1 << 3 */
 #define CAM_FRAME_SIZE  (CAM_WIDTH * CAM_HEIGHT * 2) /* YUYV 4:2:2 */
 #define CAM_FB_COUNT    3
 
@@ -69,10 +69,6 @@ static volatile uint8_t s_last_avg;
 static frame_buffer_t *s_capture_fb;
 static volatile bool s_capture_request;
 static volatile bool s_capture_done;
-static volatile bool s_avg_valid;
-static volatile uint32_t s_avg_y;
-static volatile uint32_t s_avg_u;
-static volatile uint32_t s_avg_v;
 
 static bk_err_t camera_gpio_output(gpio_id_t gpio)
 {
@@ -261,8 +257,6 @@ static void cam_fb_release(frame_buffer_t *fb)
 static void cam_process_preview(const uint8_t *yuyv)
 {
     uint32_t sum = 0;
-    uint32_t sum_u = 0;
-    uint32_t sum_v = 0;
     uint8_t ymin = 255;
     uint8_t ymax = 0;
     yuv_layout_t layout = yuv_layout_active();
@@ -272,12 +266,9 @@ static void cam_process_preview(const uint8_t *yuyv)
         const uint8_t *row = yuyv + (uint32_t)sy * CAM_WIDTH * 2;
         for (uint32_t px = 0; px < PREVIEW_W; px++) {
             uint32_t sx = (px * CAM_WIDTH) / PREVIEW_W;
-            uint8_t y, u, v;
-            yuv_layout_sample_at(row, sx, layout, &y, &u, &v);
+            uint8_t y = yuv_layout_luma_at(row, sx, layout);
             s_luma[py * PREVIEW_W + px] = y;
             sum += y;
-            sum_u += u;
-            sum_v += v;
             if (y < ymin) {
                 ymin = y;
             }
@@ -288,18 +279,6 @@ static void cam_process_preview(const uint8_t *yuyv)
     }
 
     uint32_t avg = sum / (PREVIEW_W * PREVIEW_H);
-    uint32_t avg_u = sum_u / (PREVIEW_W * PREVIEW_H);
-    uint32_t avg_v = sum_v / (PREVIEW_W * PREVIEW_H);
-    if (!s_avg_valid) {
-        s_avg_y = avg;
-        s_avg_u = avg_u;
-        s_avg_v = avg_v;
-        s_avg_valid = true;
-    } else {
-        s_avg_y = (s_avg_y * 3U + avg) / 4U;
-        s_avg_u = (s_avg_u * 3U + avg_u) / 4U;
-        s_avg_v = (s_avg_v * 3U + avg_v) / 4U;
-    }
     uint32_t thr = avg;
     if (thr < 35) {
         thr = 35;
@@ -541,21 +520,4 @@ bk_err_t camera_test_write_reg(uint8_t page, uint8_t reg, uint8_t val)
     rv.reg = reg;
     rv.val = val;
     return bk_dvp_sensor_write_register(s_cam_handle, &rv);
-}
-
-bool camera_test_get_avg_yuv(uint32_t *y, uint32_t *u, uint32_t *v)
-{
-    if (!s_avg_valid) {
-        return false;
-    }
-    if (y != NULL) {
-        *y = s_avg_y;
-    }
-    if (u != NULL) {
-        *u = s_avg_u;
-    }
-    if (v != NULL) {
-        *v = s_avg_v;
-    }
-    return true;
 }

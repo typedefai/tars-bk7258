@@ -80,7 +80,6 @@ int main(void)
         if (oled_ok) {
             oled_show_camera();
         }
-        control_panel_awb_tick();
         rtos_delay_milliseconds(250);
     }
 

@@ -192,28 +192,6 @@ uint8_t yuv_layout_luma_at(const uint8_t *row, uint32_t x, yuv_layout_t layout)
     return row[base + ((x & 1U) ? o->y1 : o->y0)];
 }
 
-void yuv_layout_sample_at(const uint8_t *row, uint32_t x, yuv_layout_t layout,
-                          uint8_t *y, uint8_t *u, uint8_t *v)
-{
-    const yuv_offsets_t *o;
-    uint32_t base;
-
-    if (layout < YUV_LAYOUT_YUYV || layout > YUV_LAYOUT_UVYY) {
-        layout = YUV_LAYOUT_AUTO;
-    }
-    o = &s_offsets[layout];
-    base = (x & ~1U) * 2U;
-    if (y != NULL) {
-        *y = row[base + ((x & 1U) ? o->y1 : o->y0)];
-    }
-    if (u != NULL) {
-        *u = row[base + o->u];
-    }
-    if (v != NULL) {
-        *v = row[base + o->v];
-    }
-}
-
 static uint8_t clamp_u8(int v)
 {
     if (v < 0) {

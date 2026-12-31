@@ -40,17 +40,6 @@ static volatile bool s_started;
 static volatile bool s_reboot_pending;
 static uint32_t s_capture_seq;
 
-/* Software grey-world AWB: sensor internal AWB leaves a green cast on this
- * module, so drive GC2145 manual R/G/B ratio registers (P0 0xAD/0xAE/0xAF)
- * from measured frame-average U/V instead. */
-static bool s_sw_awb_enabled;
-static volatile bool s_sw_awb_hold;
-static uint8_t s_sw_r = 0x80;
-static uint8_t s_sw_g = 0x80;
-static uint8_t s_sw_b = 0x80;
-static uint8_t s_sensor_awb_82 = 0xFA;
-static uint32_t s_sw_awb_logs;
-
 static char s_req[CP_REQ_BUF_SIZE];
 static char s_resp[CP_RESP_BUF_SIZE];
 static char s_files[CP_FILES_BUF_SIZE];
@@ -576,123 +565,9 @@ static int build_diag(char *out, size_t out_len)
     return (int)used;
 }
 
-static void sw_awb_log(const char *reason)
-{
-    uint32_t y = 0;
-    uint32_t u = 0;
-    uint32_t v = 0;
-
-    (void)camera_test_get_avg_yuv(&y, &u, &v);
-    BK_LOGI(TAG, "swawb %s: enabled=%u hold=%u r=0x%02X g=0x%02X b=0x%02X avg_y=%u avg_u=%u avg_v=%u\r\n",
-            reason, s_sw_awb_enabled ? 1U : 0U, s_sw_awb_hold ? 1U : 0U,
-            s_sw_r, s_sw_g, s_sw_b,
-            (unsigned int)y, (unsigned int)u, (unsigned int)v);
-}
-
-static void sw_awb_apply_ratios(void)
-{
-    (void)camera_test_write_reg(0, 0xAD, s_sw_r);
-    (void)camera_test_write_reg(0, 0xAE, s_sw_g);
-    (void)camera_test_write_reg(0, 0xAF, s_sw_b);
-}
-
-static void sw_awb_set_enabled(bool on)
-{
-    uint8_t cur = 0;
-
-    if (!camera_test_is_ready()) {
-        return;
-    }
-    if (on) {
-        if (camera_test_read_reg(0, 0x82, &cur) == BK_OK && (cur & 0x02U) != 0) {
-            s_sensor_awb_82 = cur;
-        }
-        (void)camera_test_write_reg(0, 0x82, (uint8_t)(s_sensor_awb_82 & ~0x02U));
-        sw_awb_apply_ratios();
-        s_sw_awb_enabled = true;
-    } else {
-        (void)camera_test_write_reg(0, 0x82, s_sensor_awb_82);
-        s_sw_awb_enabled = false;
-    }
-    sw_awb_log(on ? "on" : "off");
-}
-
-void control_panel_awb_tick(void)
-{
-    uint32_t y = 0;
-    uint32_t u = 0;
-    uint32_t v = 0;
-    int err_v;
-    int err_u;
-    int dr = 0;
-    int db = 0;
-    int nr;
-    int nb;
-
-    if (!s_sw_awb_enabled || s_sw_awb_hold || !camera_test_is_ready()) {
-        return;
-    }
-    if (!camera_test_get_avg_yuv(&y, &u, &v)) {
-        return;
-    }
-    if (y < 16U) {
-        return;
-    }
-    err_v = 128 - (int)v;
-    err_u = 128 - (int)u;
-    if (err_v > 2) {
-        dr = err_v / 2;
-    } else if (err_v < -2) {
-        dr = err_v / 2;
-    }
-    if (err_u > 2) {
-        db = err_u / 2;
-    } else if (err_u < -2) {
-        db = err_u / 2;
-    }
-    if (dr > 24) {
-        dr = 24;
-    } else if (dr < -24) {
-        dr = -24;
-    }
-    if (db > 24) {
-        db = 24;
-    } else if (db < -24) {
-        db = -24;
-    }
-    if (dr == 0 && db == 0) {
-        return;
-    }
-    nr = (int)s_sw_r + dr;
-    if (nr < 0x40) {
-        nr = 0x40;
-    } else if (nr > 0xFF) {
-        nr = 0xFF;
-    }
-    nb = (int)s_sw_b + db;
-    if (nb < 0x40) {
-        nb = 0x40;
-    } else if (nb > 0xFF) {
-        nb = 0xFF;
-    }
-    if (nr != (int)s_sw_r) {
-        s_sw_r = (uint8_t)nr;
-        (void)camera_test_write_reg(0, 0xAD, s_sw_r);
-    }
-    if (nb != (int)s_sw_b) {
-        s_sw_b = (uint8_t)nb;
-        (void)camera_test_write_reg(0, 0xAF, s_sw_b);
-    }
-    if (s_sw_awb_logs < 40U) {
-        s_sw_awb_logs++;
-        sw_awb_log("adj");
-    }
-}
-
 static void handle_diag(int fd)
 {
     int n = build_diag(s_resp, sizeof(s_resp));
-    sw_awb_log("diag");
     if (n < 0) {
         http_send_text(fd, 500, "Internal Server Error", "diag failed\n");
         return;
@@ -780,7 +655,6 @@ static int build_hwtest(char *out, size_t out_len)
         return n;
     }
     out[0] = '\0';
-    s_sw_awb_hold = true;
     (void)camera_test_read_reg(0, 0x8C, &save_8c);
     (void)camera_test_read_reg(0, 0x8D, &save_8d);
     /* Enable GC2145 test image (after EEINTP, UXGA mode). */
@@ -793,7 +667,6 @@ static int build_hwtest(char *out, size_t out_len)
     (void)camera_test_write_reg(0, 0x8C, save_8c);
     (void)camera_test_write_reg(0, 0x8D, save_8d);
     (void)camera_test_write_reg(0, 0xFE, 0x00);
-    s_sw_awb_hold = false;
     rtos_delay_milliseconds(300);
     BK_LOGI(TAG, "hwtest done, sensor test pattern disabled\r\n");
     out_printf(out, out_len, &used, "hwtest done; sensor restored\n");
@@ -844,14 +717,13 @@ static int build_wbtest(char *out, size_t out_len)
         return n;
     }
     out[0] = '\0';
-    s_sw_awb_hold = true;
     (void)camera_test_read_reg(0, 0x82, &save_82);
     (void)camera_test_read_reg(0, 0xAD, &save_ad);
     (void)camera_test_read_reg(0, 0xAE, &save_ae);
     (void)camera_test_read_reg(0, 0xAF, &save_af);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (cases[i].awb_on) {
-            (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 | 0x02U));
+            (void)camera_test_write_reg(0, 0x82, save_82);
         } else {
             (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
             (void)camera_test_write_reg(0, 0xAD, cases[i].r_ratio);
@@ -866,7 +738,6 @@ static int build_wbtest(char *out, size_t out_len)
     (void)camera_test_write_reg(0, 0xAE, save_ae);
     (void)camera_test_write_reg(0, 0xAF, save_af);
     (void)camera_test_write_reg(0, 0xFE, 0x00);
-    s_sw_awb_hold = false;
     rtos_delay_milliseconds(300);
     BK_LOGI(TAG, "wbtest done, sensor AWB/ratios restored\r\n");
     out_printf(out, out_len, &used, "wbtest done; sensor restored\n");
@@ -878,6 +749,229 @@ static void handle_wbtest(int fd)
     int n = build_wbtest(s_resp, sizeof(s_resp));
     if (n < 0) {
         http_send_text(fd, 500, "Internal Server Error", "wbtest failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
+static uint8_t isptest_read(uint8_t page, uint8_t reg)
+{
+    uint8_t v = 0;
+    return (camera_test_read_reg(page, reg, &v) == BK_OK) ? v : 0xFF;
+}
+
+static void isptest_log_regs(const char *label)
+{
+    uint8_t p80 = isptest_read(0, 0x80);
+    uint8_t p81 = isptest_read(0, 0x81);
+    uint8_t p82 = isptest_read(0, 0x82);
+    uint8_t p83 = isptest_read(0, 0x83);
+    uint8_t p84 = isptest_read(0, 0x84);
+    uint8_t p8c = isptest_read(0, 0x8C);
+    uint8_t p8d = isptest_read(0, 0x8D);
+    uint8_t pad = isptest_read(0, 0xAD);
+    uint8_t pae = isptest_read(0, 0xAE);
+    uint8_t paf = isptest_read(0, 0xAF);
+    uint8_t pb3 = isptest_read(0, 0xB3);
+    uint8_t pb4 = isptest_read(0, 0xB4);
+    uint8_t pb5 = isptest_read(0, 0xB5);
+    uint8_t pec = isptest_read(0, 0xEC);
+    uint8_t ped = isptest_read(0, 0xED);
+    uint8_t pee = isptest_read(0, 0xEE);
+    uint8_t pef = isptest_read(0, 0xEF);
+    uint8_t p163 = isptest_read(1, 0x63);
+    uint8_t p174 = isptest_read(1, 0x74);
+    uint8_t p175 = isptest_read(1, 0x75);
+    uint8_t p2c0 = isptest_read(2, 0xC0);
+    uint8_t p2d1 = isptest_read(2, 0xD1);
+    uint8_t p2d2 = isptest_read(2, 0xD2);
+
+    (void)camera_test_write_reg(0, 0xFE, 0x00); /* restore page 0 */
+    BK_LOGI(TAG,
+            "isptest regs %s: P0[80=%02X 81=%02X 82=%02X 83=%02X 84=%02X 8C=%02X 8D=%02X "
+            "AD=%02X AE=%02X AF=%02X B3=%02X B4=%02X B5=%02X "
+            "EC=%02X ED=%02X EE=%02X EF=%02X] "
+            "P1[63=%02X 74=%02X 75=%02X] P2[C0=%02X D1=%02X D2=%02X]\r\n",
+            label, p80, p81, p82, p83, p84, p8c, p8d,
+            pad, pae, paf, pb3, pb4, pb5, pec, ped, pee, pef,
+            p163, p174, p175, p2c0, p2d1, p2d2);
+}
+
+static int build_isptest(char *out, size_t out_len)
+{
+    static const struct {
+        const char *name;
+        uint8_t pattern;
+    } patterns[] = {
+        {"white", 0x48},
+        {"red", 0x58},
+        {"green", 0x68},
+        {"magenta", 0xA8},
+    };
+    static const struct {
+        const char *name;
+        uint8_t mode_8c;
+    } stages[] = {
+        {"after_eeintp", 0x09}, /* datasheet P0:0x8C[0], after EEINTP */
+        {"lsc", 0x0A},          /* datasheet P0:0x8C[1], LSC test image */
+        {"input", 0x0C},        /* datasheet P0:0x8C[2], input test image */
+    };
+    uint8_t save_80 = 0x7F;
+    uint8_t save_82 = 0xFA;
+    uint8_t save_83 = 0x00;
+    uint8_t save_84 = 0x02;
+    uint8_t save_8c = 0x00;
+    uint8_t save_8d = 0x01;
+    uint8_t save_ad = 0x80;
+    uint8_t save_ae = 0x80;
+    uint8_t save_af = 0x80;
+    uint8_t save_b3 = 0x40;
+    uint8_t save_b4 = 0x40;
+    uint8_t save_b5 = 0x40;
+    uint8_t save_ec = 0x06;
+    uint8_t save_ed = 0x04;
+    uint8_t save_ee = 0x60;
+    uint8_t save_ef = 0x90;
+    char label[64];
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+
+    (void)camera_test_read_reg(0, 0x80, &save_80);
+    (void)camera_test_read_reg(0, 0x82, &save_82);
+    (void)camera_test_read_reg(0, 0x83, &save_83);
+    (void)camera_test_read_reg(0, 0x84, &save_84);
+    (void)camera_test_read_reg(0, 0x8C, &save_8c);
+    (void)camera_test_read_reg(0, 0x8D, &save_8d);
+    (void)camera_test_read_reg(0, 0xAD, &save_ad);
+    (void)camera_test_read_reg(0, 0xAE, &save_ae);
+    (void)camera_test_read_reg(0, 0xAF, &save_af);
+    (void)camera_test_read_reg(0, 0xB3, &save_b3);
+    (void)camera_test_read_reg(0, 0xB4, &save_b4);
+    (void)camera_test_read_reg(0, 0xB5, &save_b5);
+    (void)camera_test_read_reg(0, 0xEC, &save_ec);
+    (void)camera_test_read_reg(0, 0xED, &save_ed);
+    (void)camera_test_read_reg(0, 0xEE, &save_ee);
+    (void)camera_test_read_reg(0, 0xEF, &save_ef);
+
+    isptest_log_regs("baseline");
+    capture_stats_line("isptest baseline real", out, out_len, &used);
+
+    /* 1. Disable CC block: P0:0x80[5]. */
+    (void)camera_test_write_reg(0, 0x80, (uint8_t)(save_80 & ~0x20U));
+    rtos_delay_milliseconds(350);
+    isptest_log_regs("cc_off");
+    capture_stats_line("isptest cc_off real", out, out_len, &used);
+    (void)camera_test_write_reg(0, 0x80, save_80);
+
+    /* 2. Disable LSC block: P0:0x80[0]. */
+    (void)camera_test_write_reg(0, 0x80, (uint8_t)(save_80 & ~0x01U));
+    rtos_delay_milliseconds(350);
+    isptest_log_regs("lsc_off");
+    capture_stats_line("isptest lsc_off real", out, out_len, &used);
+    (void)camera_test_write_reg(0, 0x80, save_80);
+
+    /* 3. Disable AWB: P0:0x82[1]. */
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+    rtos_delay_milliseconds(350);
+    isptest_log_regs("awb_off");
+    capture_stats_line("isptest awb_off real", out, out_len, &used);
+
+    /* 4. With AWB off, test whether writing B3/B4/B5 changes RGB gains. */
+    (void)camera_test_write_reg(0, 0xAD, 0x80);
+    (void)camera_test_write_reg(0, 0xAE, 0x80);
+    (void)camera_test_write_reg(0, 0xAF, 0x80);
+    (void)camera_test_write_reg(0, 0xB3, 0x40);
+    (void)camera_test_write_reg(0, 0xB4, 0x40);
+    (void)camera_test_write_reg(0, 0xB5, 0x40);
+    rtos_delay_milliseconds(350);
+    isptest_log_regs("gains_reset");
+    capture_stats_line("isptest gains_reset real", out, out_len, &used);
+
+    /* Restore AWB/ratios before window test. */
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0xB3, save_b3);
+    (void)camera_test_write_reg(0, 0xB4, save_b4);
+    (void)camera_test_write_reg(0, 0xB5, save_b5);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+
+    /* 5. AWB measure window over the active 640x480 crop window:
+     * crop is col=160..1456, row=120..1096; registers use full-array/8. */
+    (void)camera_test_write_reg(0, 0xEC, 0x14);
+    (void)camera_test_write_reg(0, 0xED, 0x0F);
+    (void)camera_test_write_reg(0, 0xEE, 0xB6);
+    (void)camera_test_write_reg(0, 0xEF, 0x89);
+    rtos_delay_milliseconds(800);
+    isptest_log_regs("awbwin_crop");
+    capture_stats_line("isptest awbwin_crop real", out, out_len, &used);
+    (void)camera_test_write_reg(0, 0xEC, save_ec);
+    (void)camera_test_write_reg(0, 0xED, save_ed);
+    (void)camera_test_write_reg(0, 0xEE, save_ee);
+    (void)camera_test_write_reg(0, 0xEF, save_ef);
+    (void)camera_test_write_reg(0, 0x80, save_80);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0x83, save_83);
+    rtos_delay_milliseconds(400);
+
+    /* 6. Internal test images injected at all three datasheet tap points:
+     * after EEINTP, after LSC, and at ISP input. If input/LSC patterns are
+     * neutral but real frames are green, the fault is in the analog/optical
+     * path; if input patterns are already green, it is in ISP/AWB/CC. */
+    for (size_t s = 0; s < sizeof(stages) / sizeof(stages[0]); s++) {
+        (void)camera_test_write_reg(0, 0x8C, stages[s].mode_8c);
+        rtos_delay_milliseconds(400);
+        isptest_log_regs(stages[s].name);
+        for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+            (void)camera_test_write_reg(0, 0x8D, patterns[i].pattern);
+            rtos_delay_milliseconds(350);
+            snprintf(label, sizeof(label), "isptest %s %s", stages[s].name, patterns[i].name);
+            capture_stats_line(label, out, out_len, &used);
+        }
+    }
+
+    (void)camera_test_write_reg(0, 0x8C, save_8c);
+    (void)camera_test_write_reg(0, 0x8D, save_8d);
+    (void)camera_test_write_reg(0, 0x80, save_80);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0x83, save_83);
+    (void)camera_test_write_reg(0, 0x84, save_84);
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0xB3, save_b3);
+    (void)camera_test_write_reg(0, 0xB4, save_b4);
+    (void)camera_test_write_reg(0, 0xB5, save_b5);
+    (void)camera_test_write_reg(0, 0xEC, save_ec);
+    (void)camera_test_write_reg(0, 0xED, save_ed);
+    (void)camera_test_write_reg(0, 0xEE, save_ee);
+    (void)camera_test_write_reg(0, 0xEF, save_ef);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(400);
+    BK_LOGI(TAG, "isptest done, sensor registers restored\r\n");
+    out_printf(out, out_len, &used, "isptest done; see serial log\n");
+    return (int)used;
+}
+
+static void handle_isptest(int fd)
+{
+    int n = build_isptest(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "isptest failed\n");
         return;
     }
     if (strncmp(s_resp, "ERR:", 4) == 0) {
@@ -923,7 +1017,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  diag                 dump YUV stats + key GC2145 registers to serial log\n"
                    "  hwtest               run GC2145 white/red/green/magenta test patterns and log stats\n"
                    "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
-                   "  awb [on|off]         show/toggle software AWB (manual ratio control loop)\n"
+                   "  isptest              toggle CC/LSC/AWB, test AWB window + 3 test-pattern tap points\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "info") == 0) {
@@ -1005,25 +1099,10 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         if (n > 0) {
             used = (size_t)n;
         }
-    } else if (strcmp(cmd, "awb") == 0 || strcmp(cmd, "swawb") == 0) {
-        if (arg[0] == '\0') {
-            uint32_t y = 0;
-            uint32_t u = 0;
-            uint32_t v = 0;
-            (void)camera_test_get_avg_yuv(&y, &u, &v);
-            out_printf(out, out_len, &used,
-                       "swawb enabled=%u hold=%u r=0x%02X g=0x%02X b=0x%02X avg_y=%u avg_u=%u avg_v=%u\n"
-                       "usage: awb [on|off]\n",
-                       s_sw_awb_enabled ? 1U : 0U, s_sw_awb_hold ? 1U : 0U,
-                       s_sw_r, s_sw_g, s_sw_b,
-                       (unsigned int)y, (unsigned int)u, (unsigned int)v);
-            sw_awb_log("cmd");
-        } else if (strcmp(arg, "on") == 0) {
-            sw_awb_set_enabled(true);
-        } else if (strcmp(arg, "off") == 0) {
-            sw_awb_set_enabled(false);
-        } else {
-            out_printf(out, out_len, &used, "usage: awb [on|off]\n");
+    } else if (strcmp(cmd, "isptest") == 0 || strcmp(cmd, "isp") == 0) {
+        int n = build_isptest(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
         }
     } else if (strcmp(cmd, "camreg") == 0 || strcmp(cmd, "reg") == 0) {
         unsigned int page = 0;
@@ -1203,6 +1282,8 @@ static void handle_client(int fd)
         handle_hwtest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/wbtest") == 0) {
         handle_wbtest(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/isptest") == 0) {
+        handle_isptest(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
@@ -1365,10 +1446,6 @@ bk_err_t control_panel_start(void)
         s_started = false;
         return ret;
     }
-    s_sw_r = 0x80;
-    s_sw_g = 0x80;
-    s_sw_b = 0x80;
-    sw_awb_set_enabled(true);
     return BK_OK;
 }
 
