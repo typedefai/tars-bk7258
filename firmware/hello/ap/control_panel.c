@@ -1243,6 +1243,117 @@ static void handle_awbcfg(int fd)
                              s_resp, (size_t)n);
 }
 
+static int build_awbwin(char *out, size_t out_len)
+{
+    static const struct {
+        const char *name;
+        uint8_t x0;
+        uint8_t y0;
+        uint8_t x1;
+        uint8_t y1;
+    } wins[] = {
+        {"awbwin default", 0x06, 0x04, 0x60, 0x90},
+        {"awbwin full_sensor8", 0x14, 0x0F, 0xB6, 0x89},
+        {"awbwin crop_rel8", 0x02, 0x02, 0x9F, 0x77},
+        {"awbwin mixed16_8", 0x0A, 0x0F, 0x5B, 0x89},
+        {"awbwin out8", 0x02, 0x02, 0x4E, 0x3A},
+        {"awbwin full_ff", 0x00, 0x00, 0xFF, 0xFF},
+    };
+    uint8_t save_ec = 0x06;
+    uint8_t save_ed = 0x04;
+    uint8_t save_ee = 0x60;
+    uint8_t save_ef = 0x90;
+    uint8_t save_82 = 0xFA;
+    uint8_t save_ad = 0x80;
+    uint8_t save_ae = 0x80;
+    uint8_t save_af = 0x80;
+    uint8_t save_b3 = 0x40;
+    uint8_t save_b4 = 0x40;
+    uint8_t save_b5 = 0x40;
+    char label[64];
+    size_t used = 0;
+    int n;
+
+    if (out == NULL || out_len == 0) {
+        return -1;
+    }
+    if (!camera_test_is_ready()) {
+        n = snprintf(out, out_len, "ERR: camera not ready\n");
+        return n;
+    }
+    out[0] = '\0';
+
+    (void)camera_test_read_reg(0, 0xEC, &save_ec);
+    (void)camera_test_read_reg(0, 0xED, &save_ed);
+    (void)camera_test_read_reg(0, 0xEE, &save_ee);
+    (void)camera_test_read_reg(0, 0xEF, &save_ef);
+    (void)camera_test_read_reg(0, 0x82, &save_82);
+    (void)camera_test_read_reg(0, 0xAD, &save_ad);
+    (void)camera_test_read_reg(0, 0xAE, &save_ae);
+    (void)camera_test_read_reg(0, 0xAF, &save_af);
+    (void)camera_test_read_reg(0, 0xB3, &save_b3);
+    (void)camera_test_read_reg(0, 0xB4, &save_b4);
+    (void)camera_test_read_reg(0, 0xB5, &save_b5);
+
+    for (size_t i = 0; i < sizeof(wins) / sizeof(wins[0]); i++) {
+        (void)camera_test_write_reg(0, 0xEC, wins[i].x0);
+        (void)camera_test_write_reg(0, 0xED, wins[i].y0);
+        (void)camera_test_write_reg(0, 0xEE, wins[i].x1);
+        (void)camera_test_write_reg(0, 0xEF, wins[i].y1);
+        (void)camera_test_write_reg(0, 0xAD, 0x80);
+        (void)camera_test_write_reg(0, 0xAE, 0x80);
+        (void)camera_test_write_reg(0, 0xAF, 0x80);
+        /* Restart AWB from reset gains so the new window takes effect. */
+        (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+        (void)camera_test_write_reg(0, 0xB3, 0x40);
+        (void)camera_test_write_reg(0, 0xB4, 0x40);
+        (void)camera_test_write_reg(0, 0xB5, 0x40);
+        rtos_delay_milliseconds(100);
+        (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 | 0x02U));
+        for (int t = 1; t <= 3; t++) {
+            rtos_delay_milliseconds(500);
+            BK_LOGI(TAG, "%s t=%dms B3=%02X B4=%02X B5=%02X\r\n",
+                    wins[i].name, t * 500,
+                    isptest_read(0, 0xB3), isptest_read(0, 0xB4), isptest_read(0, 0xB5));
+        }
+        snprintf(label, sizeof(label), "%s stats", wins[i].name);
+        capture_stats_line(label, out, out_len, &used);
+    }
+
+    (void)camera_test_write_reg(0, 0xEC, save_ec);
+    (void)camera_test_write_reg(0, 0xED, save_ed);
+    (void)camera_test_write_reg(0, 0xEE, save_ee);
+    (void)camera_test_write_reg(0, 0xEF, save_ef);
+    (void)camera_test_write_reg(0, 0x82, (uint8_t)(save_82 & ~0x02U));
+    (void)camera_test_write_reg(0, 0xB3, save_b3);
+    (void)camera_test_write_reg(0, 0xB4, save_b4);
+    (void)camera_test_write_reg(0, 0xB5, save_b5);
+    (void)camera_test_write_reg(0, 0xAD, save_ad);
+    (void)camera_test_write_reg(0, 0xAE, save_ae);
+    (void)camera_test_write_reg(0, 0xAF, save_af);
+    (void)camera_test_write_reg(0, 0x82, save_82);
+    (void)camera_test_write_reg(0, 0xFE, 0x00);
+    rtos_delay_milliseconds(300);
+    BK_LOGI(TAG, "awbwin done, sensor AWB window restored\r\n");
+    out_printf(out, out_len, &used, "awbwin done; see serial log\n");
+    return (int)used;
+}
+
+static void handle_awbwin(int fd)
+{
+    int n = build_awbwin(s_resp, sizeof(s_resp));
+    if (n < 0) {
+        http_send_text(fd, 500, "Internal Server Error", "awbwin failed\n");
+        return;
+    }
+    if (strncmp(s_resp, "ERR:", 4) == 0) {
+        http_send_text(fd, 503, "Service Unavailable", s_resp);
+        return;
+    }
+    (void)http_send_response(fd, 200, "OK", "text/plain; charset=utf-8",
+                             s_resp, (size_t)n);
+}
+
 static void execute_command(char *cmd, char *out, size_t out_len)
 {
     char *arg;
@@ -1280,6 +1391,7 @@ static void execute_command(char *cmd, char *out, size_t out_len)
                    "  wbtest               compare AWB auto vs manual R/G/B ratios and log stats\n"
                    "  awbtrack             sweep B3/B4/B5 gains + sample internal AWB adaptation\n"
                    "  awbcfg               test candidate AWB parameter variants\n"
+                   "  awbwin               test AWB measure-window coordinate variants\n"
                    "  isptest              toggle CC/LSC/AWB, test AWB window + 3 test-pattern tap points\n"
                    "  camreg <p> <r> [v]   read/write GC2145 register (page/reg/value)\n"
                    "  reboot               reboot the board\n");
@@ -1369,6 +1481,11 @@ static void execute_command(char *cmd, char *out, size_t out_len)
         }
     } else if (strcmp(cmd, "awbcfg") == 0) {
         int n = build_awbcfg(out, out_len);
+        if (n > 0) {
+            used = (size_t)n;
+        }
+    } else if (strcmp(cmd, "awbwin") == 0) {
+        int n = build_awbwin(out, out_len);
         if (n > 0) {
             used = (size_t)n;
         }
@@ -1561,6 +1678,8 @@ static void handle_client(int fd)
         handle_awbtrack(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/awbcfg") == 0) {
         handle_awbcfg(fd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/awbwin") == 0) {
+        handle_awbwin(fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/files") == 0) {
         handle_files(fd);
     } else if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0) &&
